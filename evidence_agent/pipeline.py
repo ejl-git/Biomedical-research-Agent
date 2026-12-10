@@ -1163,14 +1163,20 @@ Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1"
         self.save()
 
     # ---------- the Investigator ----------
-    def gather_context(self, question, keywords, k_facts=10, k_papers=10):
+    def gather_context(self, question, keywords, k_facts=40, k_papers=10):
+        """The checked facts and papers most related to a question. Every checked fact is offered when there are at
+        most k_facts of them (word matching alone misses 'i.v.' for 'intravenous'); beyond that, the best-matching
+        ones. Each fact carries its route, dose as written, population, size and quote."""
         qw = set(words(question + " " + " ".join(keywords)))
         rank = lambda items, k: [(key, t) for s, key, t in sorted(((len(qw & set(words(t))), key, t) for key, t in items),
-                                                                    reverse=True)[:k] if s > 0]
+                                                                    reverse=True)[:k] if s > 0 or len(items) <= k]
         S = self.state
-        facts = rank([(fid, f"{f['fact']} {f.get('dose') or ''} {f.get('population') or ''} {S['records'][f['paper']]['year']} "
-                            f"{S['records'][f['paper']]['title']}") for fid, f in S["ledger"].items()
-                      if f["status"] in ("verified", "challenged")], k_facts)
+        fact_text = lambda f: (f"{f['fact']} | route: {f.get('route') or '?'} | dose as written: {f.get('dose') or '?'} | "
+                               f"{f.get('species') or ''} {f.get('population') or ''} n={f.get('n') or '?'} | "
+                               f"{S['records'][f['paper']]['year']} {S['records'][f['paper']]['title']} | "
+                               f"quote: {f.get('quote') or ''}")
+        facts = rank([(fid, fact_text(f)) for fid, f in S["ledger"].items() if f["status"] in ("verified", "challenged")],
+                     k_facts)
         papers = rank([(rid, f"{r['year']} {r['title']} {r.get('authors', '')[:80]} {(r.get('abstract') or '')[:400]}")
                        for rid, r in S["records"].items() if self.may_read(r)], k_papers)
         labels = {f"F{i}": ("fact", fid, t) for i, (fid, t) in enumerate(facts, 1)}
@@ -1178,25 +1184,45 @@ Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1"
         return labels
 
     def try_answer(self, question, labels):
+        """One answer from the labelled items, or None if the model gave none. The answer counts ("ok") only if it
+        cites items and every number in it is in what it cites (or is a year or count the question gives). A
+        failed number check gets one retry that names the numbers; "why" says why an answer didn't count."""
         if not labels:
-            return None
-        listing = "\n".join(f"{lab}: {t[:450]}" + (f" [status: {self.state['ledger'][key]['status']}]" if kind == "fact" else "")
+            return {"answer": "", "cites": [], "missing": "", "ok": False, "why": "no checked facts or papers yet"}
+        listing = "\n".join(f"{lab}: {t[:700]}" + (f" [status: {self.state['ledger'][key]['status']}]" if kind == "fact" else "")
                             for lab, (kind, key, t) in labels.items())
-        got = self.llm.json(f"""Answer the client's question using ONLY the items below (F = checked facts with quotes,
+        prompt = f"""Answer the client's question using ONLY the items below (F = checked facts with quotes,
 R = papers: year, title, authors, abstract). If they don't answer it, say so.
 QUESTION: {question}
 ITEMS:
 {listing}
-Return JSON: {{"answerable": true/false, "answer": "max 80 words", "cites": ["F1", "R3"], "missing": "what would be needed, one sentence"}}""",
-                            label="investigator: answer", agent="Investigator")
-        if not isinstance(got, dict):
-            return None
-        cites = [c for c in got.get("cites") or [] if c in labels]
-        support = " ".join(labels[c][2] for c in cites)
+Use only numbers that appear in the items you cite. Write counts in digits.
+Return JSON: {{"answerable": true/false, "answer": "max 80 words", "cites": ["F1", "R3"], "missing": "what would be needed, one sentence"}}"""
+        got, bad = None, set()
+        for attempt in range(2):
+            got = self.llm.json(prompt, label="investigator: answer", agent="Investigator")
+            if not isinstance(got, dict):
+                return None
+            cites = [c for c in got.get("cites") or [] if c in labels]
+            allowed = numbers(" ".join(labels[c][2] for c in cites)) | numbers(question)
+            allowed |= self.allowed_numbers([self.state["ledger"][labels[c][1]] for c in cites if labels[c][0] == "fact"])
+            allowed |= {str(i) for i in range(1, len({labels[c][1] for c in cites}) + 1)}   # "two studies"
+            bad = numbers(got.get("answer")) - allowed
+            if not (got.get("answerable") is True and cites and bad):
+                break
+            prompt += (f"\nYour last answer used numbers that are not in the items it cites: {', '.join(sorted(bad))}. "
+                       "Answer again using only numbers that appear in the cited items.")
+        missing = str(got.get("missing") or "").strip()
+        if missing.lower() in ("none", "null", "n/a", "na", "-", "nothing"):
+            missing = ""
         ans = str(got.get("answer") or "")
-        checks = {"has_citations": bool(cites), "numbers_in_sources": numbers(ans) <= numbers(support) if cites else False}
-        return {"answer": ans, "cites": cites, "missing": str(got.get("missing") or ""),
-                "ok": bool(got.get("answerable")) and all(checks.values()), "checks": checks}
+        answerable = got.get("answerable") is True or str(got.get("answerable")).lower() == "true"
+        ok = answerable and bool(cites) and not bad
+        why = ("" if ok else "the model said the checked evidence doesn't answer it" if not answerable else
+               "the answer cited no sources" if not cites else
+               f"the answer used numbers not found in its sources ({', '.join(sorted(bad))})")
+        return {"answer": ans, "cites": cites, "missing": missing, "ok": ok, "why": why,
+                "checks": {"has_citations": bool(cites), "numbers_in_sources": not bad}}
 
     def investigate(self, question, keywords, max_new):
         """Code searches Europe PMC with the names and the question's keywords; the model triages and reads."""
@@ -1279,7 +1305,9 @@ Return JSON: {{"in_scope": true, "why": "max 15 words", "keywords": [up to 6 wor
             labels = self.gather_context(question, keywords)
             result = self.try_answer(question, labels)
             steps.append(f"checked what we already have: {sum(v[0] == 'fact' for v in labels.values())} facts, "
-                         f"{sum(v[0] == 'paper' for v in labels.values())} papers -> " + ("answered" if result and result["ok"] else "not enough"))
+                         f"{sum(v[0] == 'paper' for v in labels.values())} papers -> " +
+                         ("answered" if result and result["ok"] else
+                          f"not answered ({result['why'] if result else 'the model service did not reply'})"))
             added = []
             if not (result and result["ok"]) and search:
                 more, added = self.investigate(question, keywords or [w for w in words(question) if len(w) > 3][:5], max_new)
@@ -1288,8 +1316,15 @@ Return JSON: {{"in_scope": true, "why": "max 15 words", "keywords": [up to 6 wor
                 result = self.try_answer(question, labels)
                 steps.append("answered with the new evidence" if result and result["ok"] else "still not enough to answer")
             ok = bool(result and result["ok"])
+            if ok:
+                missing = ""
+            elif result is None:
+                missing = "The model service didn't reply in time. Ask again: nothing has to be re-run."
+            else:
+                missing = result.get("missing") or (f"Not answered: {result['why']}." + (
+                    "" if search else " Tick 'Search for new papers' to let the Investigator look further."))
             entry = {"time": now(), "question": question, "model": self.llm.current, "steps": steps, "added_papers": added,
-                     "answer": result["answer"] if ok else None, "missing": (result or {}).get("missing", ""),
+                     "answer": result["answer"] if ok else None, "missing": missing,
                      "cites": [(labels[c][0], labels[c][1]) for c in result["cites"]] if ok else [], "forced": force}
             self.state["asks"].append(entry)
             self.log("Investigator", "ask", {"question": question, "answered": ok, "papers_added": len(added)})

@@ -758,6 +758,48 @@ def test_final_mode_timing():
     assert EA.estimate(langs, ["eng"], 1, "final")["minutes"] > 5 * EA.estimate(langs, ["eng"], 1, "dev")["minutes"]
 
 
+def test_investigator_uses_the_ledger():
+    """Ask with search off: every checked fact is offered (word matching alone misses 'i.v.' for 'intravenous'),
+    a count written as a word is not an unsupported number, a bad number gets one retry, and a model reply of
+    'None' is never shown as the answer text."""
+    llm = FakeLLM()
+    qs = EA.check_questions(llm, DRUG, [DRUG], ["What doses have been given?"])
+    run = Run(DRUG, [DRUG], ["eng"], qs, "final", {"why": "t"}, out_dir=tempfile.mkdtemp(), llm=llm)
+    for i, (yr, route, dose, text) in enumerate([
+            (1993, "i.v.", "400 mg", "Testamide was given as a 400 mg i.v. infusion to 8 volunteers."),
+            (1995, "i.v.", "800 mg", "Testamide 800 mg was infused i.v. in 20 healthy volunteers."),
+            (2001, "oral", "1200 mg/day", "Oral testamide 1200 mg/day was given for 3 months.")] +
+            [(2010 + k, "oral", f"{100 * k} mg", f"Oral testamide {100 * k} mg daily in a cohort.") for k in range(1, 15)]):
+        rid = f"P{i}"
+        run.state["records"][rid] = {"id": rid, "year": str(yr), "title": f"Study {i}", "language": "eng", "abstract": text}
+        run.state["ledger"][f"{rid}#1"] = {"paper": rid, "question": "q1", "fact": text, "route": route, "dose": dose,
+                                          "quote": text, "status": "verified", "species": "human", "issues": []}
+    labels = run.gather_context("What intravenous doses of testamide have been given to people?", ["intravenous", "dose"])
+    assert sum(v[0] == "fact" for v in labels.values()) == 17                    # all 17 checked facts offered
+    iv = [lab for lab, v in labels.items() if v[0] == "fact" and "i.v." in v[2]]
+    replies = []
+
+    def answer(prompt, label="", **kw):
+        if label == "investigator: plan":
+            return {"in_scope": True, "why": "t", "keywords": ["intravenous", "dose"]}
+        if label == "investigator: answer":
+            replies.append(prompt)
+            if len(replies) == 1:                                           # first try: an invented number
+                return {"answerable": True, "cites": iv, "missing": "None",
+                        "answer": "Two i.v. doses were given: 400 mg (1993) and 800 mg (1995) in 99 people."}
+            return {"answerable": True, "cites": iv, "missing": "None",
+                    "answer": "Two i.v. doses were given: 400 mg to 8 volunteers (1993) and 800 mg to 20 (1995)."}
+        return llm.json(prompt, label=label, **kw)
+    run.llm.json = answer
+    entry = run.ask("What intravenous doses of testamide have been given to people?", search=False)
+    assert entry["answer"] and "800 mg" in entry["answer"] and len(replies) == 2 and "99" in replies[1]
+    run.llm.json = lambda prompt, label="", **kw: ({"in_scope": True, "keywords": []} if label == "investigator: plan" else
+                                                   {"answerable": False, "cites": [], "missing": "None", "answer": ""})
+    entry = run.ask("What intravenous doses of testamide have been given to people?", search=False)
+    assert entry["answer"] is None and entry["missing"] != "None" and "doesn't answer" in entry["missing"]
+    assert "Search for new papers" in entry["missing"]
+
+
 def test_estimate():
     langs = [{"code": "eng", "records": 900}, {"code": "deu", "records": 45}, {"code": "jpn", "records": 25}]
     full = EA.estimate(langs, ["eng", "deu"], 2, "final")
