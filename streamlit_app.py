@@ -92,7 +92,7 @@ if ss.get("llm_mode") != ss["mode"]:
         ss["run"].llm = EA.LLM(ss["mode"], call_log=ss["run"].state["calls"])
         ss["run"].mode = ss["run"].state["meta"]["mode"] = ss["mode"]
 LLM = ss["llm"]
-SETUP_KEYS = ("compound", "found", "scope", "planner", "name_rows", "names_ver", "names", "langs", "lang_ticks", "langs_ver",
+SETUP_KEYS = ("compound", "found", "scope", "planner", "qcheck_ver", "use_caps", "confirm_new", "name_rows", "names_ver", "names", "langs", "lang_ticks", "langs_ver",
               "languages", "qtext",
               "qcheck", "questions", "run", "worker", "last")
 
@@ -103,8 +103,12 @@ with st.sidebar:
         reset("mode"); st.rerun()
     if "compound" in ss:
         st.markdown(f"**Compound:** {ss['compound']}")
-        if st.button("Start a new compound", width="stretch"):
-            reset(*SETUP_KEYS); st.rerun()
+        if st.button("Start a new search", width="stretch", key="new_search_sidebar"):
+            if "run" in ss:
+                ss["confirm_new"] = "top"         # results exist: ask first (shown at the top of the page)
+            else:
+                reset(*SETUP_KEYS)
+            st.rerun()
 
 
 # =====================================================================================================================
@@ -487,6 +491,35 @@ def library_tab(run):
 
 
 # =====================================================================================================================
+# Start a new search: back to the first screen, with a warning and a last chance to save the results
+# =====================================================================================================================
+def new_search_panel(run, where):
+    """where: 'top' (asked from the sidebar) or 'end' (bottom of the results)."""
+    if where == "end" and ss.get("confirm_new") != "end":
+        st.divider()
+        st.markdown("**Finished with this compound?**")
+        if st.button("Start a new search", type="primary", key="new_search_end"):
+            ss["confirm_new"] = "end"; st.rerun()
+        return
+    if ss.get("confirm_new") != where:
+        return
+    with st.container(border=True):
+        st.warning("**Start a new search?** The results for this compound will be cleared from the app. The free host "
+                   "doesn't keep them, so download the run first if you want it (you can load it again later from the "
+                   "first screen).")
+        st.download_button("Download this run first (state.json)", data=json.dumps(run.state, indent=1, default=str),
+                           file_name=f"{EA.run_name(run.drug)}_{run.mode}_state.json", mime="application/json",
+                           key=f"save_before_new_{where}")
+        c1, c2, c3 = st.columns(3)
+        if c1.button(f"New search, keep {MODE_NAME.split(' (')[0]} mode", type="primary", key=f"new_keep_{where}", width="stretch"):
+            reset(*SETUP_KEYS); st.rerun()
+        if c2.button("Back to the very start (choose the mode again)", key=f"new_mode_{where}", width="stretch"):
+            reset(*SETUP_KEYS, "mode"); st.rerun()
+        if c3.button("Cancel", key=f"new_cancel_{where}", width="stretch"):
+            reset("confirm_new"); st.rerun()
+
+
+# =====================================================================================================================
 # Results
 # =====================================================================================================================
 def results(run):
@@ -573,7 +606,9 @@ if "run" in ss:
     if worker is not None and worker.is_alive():
         show_progress(ss["run"])
     else:
+        new_search_panel(ss["run"], "top")
         results(ss["run"])
+        new_search_panel(ss["run"], "end")
 elif "scope" not in ss:
     step_compound()
 elif ss["scope"]["refusal"] and not ss["scope"].get("overridden"):

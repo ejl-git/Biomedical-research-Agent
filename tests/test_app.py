@@ -82,6 +82,17 @@ def test_app_flow():
     assert any("Out of scope" in m.value for m in at.markdown)
     click(at, "Ask anyway (override the scope guard)")
     assert not at.exception, at.exception
+    # Start a new search: warns, offers the download, then goes back to the compound screen in the same mode
+    at.button[[b.key for b in at.button].index("new_search_end")].click().run()
+    assert any("Start a new search?" in w.value for w in at.warning)
+    click(at, "New search, keep Development mode")
+    assert "run" not in at.session_state and "compound" not in at.session_state and at.session_state["mode"] == "dev"
+    assert at.text_input[0].label == "Drug or compound"
+    at.text_input[0].input(T.DRUG)
+    click(at, "Continue")
+    assert any("Which names" in s.value for s in at.subheader)             # a fresh start, no leftovers
+    click(at, "Start a new search")                                         # (sidebar) no results yet: clears at once
+    assert "compound" not in at.session_state
 
 
 if __name__ == "__main__":
