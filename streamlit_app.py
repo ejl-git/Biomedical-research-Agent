@@ -258,7 +258,7 @@ def step_languages():
         ss["lang_ticks"], ss["langs_ver"] = {l["code"]: False for l in ss["langs"]}, time.time_ns()
     st.subheader("Which languages should the agents cover?")
     st.caption("Found in Europe PMC for the names you chose, in alphabetical order. None are ticked: choose the ones you "
-               "want. Non-English papers are searched and triaged, but only count as evidence once an expert translation "
+               "want. Non-English papers are searched and skimmed (title and abstract), but only count as evidence once an expert translation "
                "arrives (the translation rule).")
     if not ss["langs"]:
         st.warning("Europe PMC didn't answer, so no languages could be detected. English is offered.")
@@ -319,7 +319,7 @@ def step_questions():
         keep = [q for q in ss["qcheck"] if q["on_topic"] or q.get("override")]
         if keep:
             st.markdown("#### How the agents will read your questions")
-            st.caption("Check these before the run. The agents search, triage, check and grade confidence within the "
+            st.caption("Check these before the run. The agents search, skim, read, check and grade confidence within the "
                        "scope you confirm here, and the briefing restates it. Change anything that isn't what you meant.")
         edits = {}
         for q in keep:
@@ -372,7 +372,8 @@ def step_run_setup():
                 ", ".join(EA.lang_name(c) for c in ss["languages"]) + "  \n**Questions:**\n" +
                 "\n".join(f"- {q['text']}" + (" *(scope guard overridden)*" if q.get("override") else "") +
                           f"  \n  <small>Scope: {_h.escape(EA.scope_text(q))}</small>" for q in ss["questions"]), unsafe_allow_html=True)
-    st.info("**Full coverage.** The Triage agent skims every paper found (10 per request), and the Reader reads every "
+    st.info("**Full coverage.** The Triage agent skims every paper found (it reads each title and abstract and decides "
+            "which papers are worth reading in full, 10 per request), and the Reader reads every "
             "paper it marks relevant (one per request), so nothing is left out for cost reasons.")
     read_cap = triage_cap = None
     with st.expander("Advanced: limit time and cost"):
@@ -380,10 +381,18 @@ def step_run_setup():
                    "says so in its report, and the briefing lists relevant papers it didn't read.")
         if st.checkbox("Limit the number of papers", key="use_caps"):
             c1, c2 = st.columns(2)
-            triage_cap = int(c1.number_input("Most papers to triage", 10, 2000, 200, step=10))
+            triage_cap = int(c1.number_input("Most papers to skim (title and abstract)", 10, 2000, 200, step=10,
+                                             help="The Triage agent reads each title and abstract and decides which "
+                                                  "papers are worth reading in full."))
             read_cap = int(c2.number_input("Most papers to read", 1, 500, 30, step=5))
+    with st.expander("Advanced: confidence thresholds"):
+        st.caption("Adjustable defaults. A study this size or larger meets the sample-size criterion; a size the paper "
+                   "doesn't report counts as unknown, never as a failure.")
+        c1, c2 = st.columns(2)
+        n_h = int(c1.number_input("Smallest adequate study: people", 1, 10000, 20, key="n_human"))
+        n_a = int(c2.number_input("Smallest adequate study: animals", 1, 10000, 10, key="n_animal"))
     est = EA.estimate(ss["langs"], ss["languages"], len(ss["questions"]), ss["mode"], triage_cap, read_cap)
-    st.caption(f"Rough estimate for {MODE_NAME} mode: about {est['papers']} papers found, {est['triaged']} triaged, "
+    st.caption(f"Rough estimate for {MODE_NAME} mode: about {est['papers']} papers found, {est['triaged']} skimmed, "
                f"{est['read']} read; about {est['calls']} model requests and {est['minutes']} minutes. The real numbers "
                "depend on what the Scout finds.")
     c1, c2 = st.columns([3, 1])
@@ -391,6 +400,7 @@ def step_run_setup():
         setup_calls = list(LLM.calls)
         run = EA.Run(ss["compound"], ss["names"], ss["languages"], ss["questions"], ss["mode"], ss["scope"],
                      settings={"read_cap": read_cap, "triage_cap": triage_cap,
+                               "min_n": {"human": n_h, "animal": n_a, "in vitro": None},
                                "contact_email": os.environ.get("CONTACT_EMAIL", "")}, llm=EA.LLM(ss["mode"]))
         run.state["calls"][:0] = setup_calls
         run.meta["setup"] = {"names_offered": len(ss["name_rows"]), "languages_found": ss["langs"], "estimate": est,
@@ -418,6 +428,11 @@ def show_progress(run):
 # =====================================================================================================================
 # Library: how to get each paper with no free copy (the client chooses a route and sends; the app sends nothing)
 # =====================================================================================================================
+SUMMARY_LABELS = {"triaged": "papers skimmed (title and abstract, by the Triage agent)",
+                  "worth_reading": "worth reading in full", "read": "papers read", "outside_scope": "set aside by your scope",
+                  "off_target": "off-target (reagent or other substance)"}
+
+
 def library_tab(run):
     S = run.state
     run.settings["resolver_url"] = ss.get("resolver_url") or os.environ.get("LIBRARY_RESOLVER_URL", "")
@@ -473,7 +488,7 @@ def library_tab(run):
                     run.mark_not_needed(rid); st.rerun()
     if not S["outbox"]:
         st.caption("Every paper worth reading had a free legal copy.")
-    st.markdown("**Expert-translation queue** (machine gists are for triage only, never evidence)")
+    st.markdown("**Expert-translation queue** (machine gists are only for deciding what to read, never evidence)")
     st.dataframe(pd.DataFrame([{"Language": q["language"], "Citation": q["citation"][:160],
                                 "Gist (machine)": q.get("gist (machine, triage only)") or "", "Status": q["status"]}
                                for q in S["translation_queue"]], columns=["Language", "Citation", "Gist (machine)", "Status"]),
@@ -575,7 +590,7 @@ def results(run):
                     st.markdown(EA.answer_html(S, a), unsafe_allow_html=True)
     with tabs[4]:
         st.markdown("#### How the run went")
-        st.dataframe(pd.DataFrame([{"Measure": k.replace("_", " "), "Value": ", ".join(v) if isinstance(v, list) else str(v)}
+        st.dataframe(pd.DataFrame([{"Measure": SUMMARY_LABELS.get(k, k.replace("_", " ")), "Value": ", ".join(v) if isinstance(v, list) else str(v)}
                                    for k, v in summ.items()]), width="stretch", hide_index=True)
         st.markdown("**Eras** (from the compound's own publication record): " + ", ".join(e[2] for e in run.meta.get("eras", [])))
         cov = (S["coverage"] or [{}])[-1].get("table")
@@ -584,7 +599,7 @@ def results(run):
             st.dataframe(pd.DataFrame(cov).T.rename(columns=EA.lang_name), width="stretch")
         ot = run.meta.get("off_target") or {}
         st.markdown(f"**Off-target uses detected:** {', '.join(ot.get('uses') or []) or 'none'}"
-                    + (f" (words that lower a paper's triage score: {', '.join(ot['words'])})" if ot.get("words") else ""))
+                    + (f" (words that lower a paper's skimming score: {', '.join(ot['words'])})" if ot.get("words") else ""))
         outs = [(i, t) for i, t in S["triage"].items() if t.get("outside_scope")]
         if outs:
             st.markdown(f"**Set aside by your confirmed scope:** {len(outs)} paper(s) studied a population outside it "

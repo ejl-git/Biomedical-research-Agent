@@ -304,6 +304,7 @@ def test_pipeline():
         pass
     for a in S["briefing"]["answers"].values():
         assert a["confidence"] in ("moderate", "low")                  # only an abstract-read trial: never "high"
+        assert "stud" in a["evidence_size"] and a["thresholds"] == {"human": 20, "animal": 10}
     assert os.path.exists(run.path)
     e = run.ask("How do I cook french fries?")
     assert e["refused"]
@@ -358,6 +359,7 @@ def test_confidence_hierarchy():
                                  "question": "q", "answer": "a", "points": [], "confidence": "high", "fact_ids": [],
                                  "criteria": conf([fact("P1", species="human")])[1]}}}})
     assert "Study design" in html and "✓" in html
+    assert EA.pipeline.size_summary([fact("P1", n=40), fact("P2", n=None)]) == "2 studies, 40 subjects in total (animals 40); size not reported for 1"
 
 
 def test_full_text_parsing_and_routes():

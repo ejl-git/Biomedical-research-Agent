@@ -40,6 +40,29 @@ ISSUES = {"duplicate_of": "major", "conflicts_with": "major", "animal_not_human"
           "not_about_drug": "major", "overstated": "major", "single_small_study": "minor", "dose_unclear": "minor"}
 
 
+def size_summary(facts):
+    """'3 studies, 164 subjects in total (people 120, animals 44); size not reported for 1': one size per paper
+    (the largest n any of its facts gives), summed."""
+    by_paper = {}
+    for f in facts:
+        p = by_paper.setdefault(f["paper"], {"n": None, "species": f.get("species") or "human"})
+        if f.get("n") and (p["n"] or 0) < f["n"]:
+            p["n"] = f["n"]
+    if not by_paper:
+        return ""
+    known = [p for p in by_paper.values() if p["n"]]
+    sp = {}
+    for p in known:
+        sp[p["species"]] = sp.get(p["species"], 0) + p["n"]
+    names = {"human": "people", "animal": "animals", "in vitro": "lab samples"}
+    out = plural(len(by_paper), "study", "studies")
+    if known:
+        out += f", {sum(sp.values())} subjects in total (" + ", ".join(f"{names.get(k, k)} {v}" for k, v in sorted(sp.items())) + ")"
+    if len(known) < len(by_paper):
+        out += f"; size not reported for {len(by_paper) - len(known)}"
+    return out
+
+
 def plural(n, one, many=None):
     return f"{n} {one if n == 1 else (many or one + 's')}"
 
@@ -965,8 +988,11 @@ Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1"
             if pts and not numbers(answer) <= numbers(cited + " " + " ".join(f["fact"] for f in facts.values())):
                 answer += " (Some numbers in this answer could not be matched to the cited facts: check the table.)"
             conf, crit = self.confidence_detail(all_facts, key)
+            size_text = size_summary([f for f in all_facts if f["status"] == "verified" and not f.get("secondary")
+                                      and (f.get("species") or "human") in self.allowed_species(key)])
             return key, {"question": q["text"], "answer": answer, "points": pts, "caveat": str(got.get("caveat") or ""),
-                         "confidence": conf, "criteria": crit, "model_confidence": got.get("confidence"),
+                         "confidence": conf, "criteria": crit, "evidence_size": size_text,
+                         "thresholds": {k: v for k, v in self.settings["min_n"].items() if v}, "model_confidence": got.get("confidence"),
                          "scope": scope_text(q),
                          "fact_ids": list(facts), "gaps": self.gaps(key)}
 
