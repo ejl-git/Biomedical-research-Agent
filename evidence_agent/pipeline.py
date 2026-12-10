@@ -35,7 +35,9 @@ DEFAULTS = {"triage_cap": None, "triage_batch": 10, "min_foreign": 8, "read_cap"
 # Status of a paper with no free copy: NEEDED -> REQUESTED (the client marks it, saying how) -> RECEIVED (PDF uploaded)
 ROUTES = {"publisher": "publisher site (pay per view or subscription)", "library": "library link resolver",
           "ill": "interlibrary loan / document delivery", "author": "e-mail to the author", "other": "other"}
-SECONDS_PER_CALL = {"dev": 4, "final": 20}       # rough, for the estimate shown before a run
+SECONDS_PER_CALL = {"dev": 4, "final": 75}       # rough, for the estimate shown before a run (measured averages)
+# Gemma (Final mode) is far slower per request: smaller requests, so each finishes well inside its time limit
+MODE_SETTINGS = {"final": {"triage_batch": 5, "sceptic_batch": 15, "brief_max_facts": 30}}
 HUMAN_WORDS = ["patients", "patient", "volunteers", "subjects", "women", "men", "clinical", "children", "healthy"]
 ISSUES = {"duplicate_of": "major", "conflicts_with": "major", "animal_not_human": "major", "per_kg_vs_total": "major",
           "not_about_drug": "major", "overstated": "major", "single_small_study": "minor", "dose_unclear": "minor",
@@ -97,7 +99,7 @@ class Run:
                  llm=None, state=None):
         """drug: the compound; names: the names the client ticked; languages: ISO codes the client ticked;
         questions: from scope.check_questions; mode: 'dev' or 'final'."""
-        self.settings = dict(DEFAULTS, **(settings or {}))
+        self.settings = dict(DEFAULTS, **MODE_SETTINGS.get(mode, {}), **(settings or {}))
         self.mode = mode
         self.state = state or {
             "meta": {"drug": drug, "names": list(names), "languages": list(languages), "questions": list(questions),
@@ -194,6 +196,10 @@ class Run:
         m = state["meta"]
         return cls(m["drug"], m["names"], m["languages"], m["questions"], mode or m.get("mode", "dev"),
                    m.get("scope"), settings, out_dir, llm, state)
+
+    def slow(self, seconds):
+        """A time limit for model work, stretched in Final mode (Gemma is much slower per request)."""
+        return seconds * getattr(self.llm, "time_scale", 1)
 
     def names_drug(self, rec):
         text = (rec.get("title", "") + " " + rec.get("abstract", "")).lower()
@@ -490,7 +496,7 @@ off_target for a paper about the wrong population, years or study type: code app
 priority high = likely contains data answering a question.""", label="triage batch", agent="Triage agent")
             return got if isinstance(got, list) else None
 
-        answers = net.parallel(one, batches, deadline_s=120 + 60 * len(batches) / s["model_workers"], workers=s["model_workers"])
+        answers = net.parallel(one, batches, deadline_s=self.slow(120 + 60 * len(batches) / s["model_workers"]), workers=s["model_workers"])
         by_model = 0
         for batch, got in zip(batches, answers):
             ans = {}
@@ -788,7 +794,7 @@ Return a JSON list (max 5 facts):
             return self.llm.json(self.reader_prompt(rec, qlist, keys, chars), label=f"read {rec['year']}",
                                  agent="Reader", max_seconds=seconds)
 
-        results = net.parallel(one, queue, deadline_s=60 + 240 * max(1, len(queue)) / s["model_workers"],
+        results = net.parallel(one, queue, deadline_s=self.slow(60 + 240 * max(1, len(queue)) / s["model_workers"]),
                                workers=s["model_workers"])
         failed = [rid for rid, got in zip(queue, results) if got is None]
         if failed:
@@ -797,7 +803,7 @@ Return a JSON list (max 5 facts):
             self.progress("Reader", f"{plural(len(failed), 'paper')} got no answer from the model service; trying "
                                     "again one at a time with a shorter extract")
             again = net.parallel(lambda rid: one(rid, s["passage_chars"] // 2, 300), failed,
-                                 deadline_s=60 + 300 * len(failed), workers=1)
+                                 deadline_s=self.slow(60 + 300 * len(failed)), workers=1)
             retried = dict(zip(failed, again))
             results = [retried.get(rid, got) if got is None else got for rid, got in zip(queue, results)]
         fails = self.state.setdefault("read_failed", {})
@@ -891,7 +897,7 @@ FACTS:
 Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate_of", "other": "F3 or null", "why": "max 20 words"}}]""",
                                  label="sceptic review", agent="Sceptic")
 
-        got = [a for res in net.parallel(one, batches, deadline_s=120 + 120 * len(batches), workers=self.settings["model_workers"])
+        got = [a for res in net.parallel(one, batches, deadline_s=self.slow(120 + 120 * len(batches)), workers=self.settings["model_workers"])
                if isinstance(res, list) for a in res]
         n_issues = 0
         for a in got:
@@ -1145,7 +1151,7 @@ Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1"
                          "scope": scope_text(q), "removed_for_numbers": removed, "failed": failed,
                          "fact_ids": list(facts), "gaps": self.gaps(key)}
 
-        for res in net.parallel(one, list(self.questions), deadline_s=400, workers=self.settings["model_workers"]):
+        for res in net.parallel(one, list(self.questions), deadline_s=self.slow(400), workers=self.settings["model_workers"]):
             if res:
                 answers[res[0]] = res[1]
         self.state["briefing"] = {"time": now(), "model": self.llm.current, "answers": answers}
@@ -1326,6 +1332,7 @@ def estimate(languages, chosen, n_questions, mode, triage_cap=None, read_cap=Non
     english = sum(min(l.get("records") or 0, 600) for l in languages if l["code"] == "eng" and "eng" in chosen)
     to_read = max(1, round(min(english, triaged) * 0.25))
     to_read = min(to_read, read_cap) if read_cap else to_read
-    calls = 3 + -(-triaged // DEFAULTS["triage_batch"]) + to_read + -(-to_read * 3 // DEFAULTS["sceptic_batch"]) + n_questions
+    s = dict(DEFAULTS, **MODE_SETTINGS.get(mode, {}))
+    calls = 3 + -(-triaged // s["triage_batch"]) + to_read + -(-to_read * 3 // s["sceptic_batch"]) + n_questions
     minutes = calls * SECONDS_PER_CALL.get(mode, 10) / (workers or DEFAULTS["model_workers"]) / 60
     return {"papers": pool, "triaged": triaged, "read": to_read, "calls": calls, "minutes": max(1, round(minutes))}

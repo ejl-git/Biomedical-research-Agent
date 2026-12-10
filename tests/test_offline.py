@@ -743,6 +743,21 @@ def test_many_names():
         net.get_json = old
 
 
+def test_final_mode_timing():
+    """Gemma is slow: the request deadline sent to Google is long enough, time limits stretch, requests are smaller."""
+    import evidence_agent.llm as LL
+    llm = LL.LLM("final", api_key="test-key")
+    assert llm.time_scale > 1 and llm.client._api_client._http_options.timeout == 300 * 1000
+    assert LL.LLM("dev", api_key="test-key").client._api_client._http_options.timeout == 90 * 1000
+    fake = FakeLLM()
+    fake.time_scale = 2.5
+    qs = EA.check_questions(fake, DRUG, [DRUG], ["What adverse events have been reported?"])
+    run = Run(DRUG, [DRUG], ["eng"], qs, "final", {"why": "t"}, out_dir=tempfile.mkdtemp(), llm=fake)
+    assert run.settings["triage_batch"] == 5 and run.settings["sceptic_batch"] == 15 and run.slow(100) == 250
+    langs = [{"code": "eng", "records": 600}]
+    assert EA.estimate(langs, ["eng"], 1, "final")["minutes"] > 5 * EA.estimate(langs, ["eng"], 1, "dev")["minutes"]
+
+
 def test_estimate():
     langs = [{"code": "eng", "records": 900}, {"code": "deu", "records": 45}, {"code": "jpn", "records": 25}]
     full = EA.estimate(langs, ["eng", "deu"], 2, "final")
