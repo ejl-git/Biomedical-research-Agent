@@ -359,7 +359,7 @@ def test_confidence_hierarchy():
                                  "question": "q", "answer": "a", "points": [], "confidence": "high", "fact_ids": [],
                                  "criteria": conf([fact("P1", species="human")])[1]}}}})
     assert "Study design" in html and "✓" in html
-    assert EA.pipeline.size_summary([fact("P1", n=40), fact("P2", n=None)]) == "2 studies, 40 subjects in total (animals 40); size not reported for 1"
+    assert EA.pipeline.size_summary([fact("P1", n=40), fact("P2", n=None)]) == "2 studies, 40 participants in total (animals 40); size not reported for 1"
 
 
 def test_full_text_parsing_and_routes():
@@ -463,6 +463,108 @@ def test_briefing_numbers():
     assert [p["text"] for p in a["points"]] == ["A supported point."]
     assert any("9999" in r for r in a["removed_for_numbers"]) and any("7777" in r for r in a["removed_for_numbers"])
     assert "could not be matched" not in a["answer"]
+
+
+def test_stress_test_fixes():
+    """Lessons from a stress-test run, with made-up names and numbers."""
+    # names: registry marks stripped; salt-record common names kept as main names; form words dropped; ';' split
+    from evidence_agent.names import clean_synonym, registry_marks
+    assert clean_synonym("Gallofix (Salt/Mix)") == "Gallofix" and registry_marks("Gallofix (Salt/Mix)")[1]
+    assert clean_synonym("Gallofix (TN)") == "Gallofix" and clean_synonym("Testamide-") == "Testamide"
+    assert clean_synonym("Testamide free acid anhydrous") == "Testamide" and clean_synonym("Testamide free base") == "Testamide"
+    entries = [{"name": DRUG, "kind": "typed"}, {"name": "Brandex", "kind": None, "salt_form": True},
+               {"name": "Testamide sodium", "kind": None}, {"name": "Testamide free", "kind": None}]
+
+    class Sorter:
+        calls, current = [], "m"
+
+        def json(self, prompt, **kw):
+            return {"related": ["N1", "N2"], "generic": ["N3"]}
+    EA.classify_names(Sorter(), DRUG, entries)
+    assert entries[1]["cls"] == "generic" and entries[1]["tick"]          # a salt form's common name: a main name
+    assert entries[2]["cls"] == "related" and not entries[2]["tick"]      # names the salt itself
+    # scope: "in people" means people only, whatever the model proposes
+    sc = EA.interpret_question(FakeLLM(), DRUG, "What is the reported incidence of rash in people given testamide?")
+    assert sc["population"] == "human" and sc["species"] == ["human"]
+    assert EA.interpret_question(None, DRUG, "What happens in cell lines and in mice?")["species"] == ["animal", "in vitro"]
+    # consistency: comparable rates far apart are flagged; different denominators are named
+    sp = T.spread(["Risk was 1 in 1,500 prescriptions.", "Incidence was 0.9 per million users.",
+                   "0.5 cases per million person-days."])
+    assert sp["ratio"] > 500 and sp["kind"] == "per person or exposure" and len(sp["kinds"]) == 2
+    assert T.spread(["2 per 100,000", "3 per 100,000"])["ratio"] == 1.5
+    # evidence size: a population-wide study is shown apart, never added to participants
+    z = EA.pipeline.size_summary([{"paper": "a", "n": 12000000, "population": "inhabitants of a region"},
+                                  {"paper": "b", "n": 300, "population": "patients"}])
+    assert z == "2 studies, 300 participants in total (people 300); population-based: 1 study covering ~12M people"
+    # a statement that the paper lacks the answer is not a fact
+    run = run_pipeline()
+    got = run.facts_from(run.state["records"]["MED:8"], [
+        {"question": "q1", "fact": "The text does not report the overall incidence.", "quote": "x"},
+        {"question": "q1", "fact": "Headache was the most common adverse event.", "quote": "Headache was the most common adverse event."}])
+    assert [f["fact"] for f in got] == ["Headache was the most common adverse event."]
+
+
+def test_consistency_in_confidence():
+    llm = FakeLLM()
+    qs = EA.check_questions(llm, DRUG, [DRUG], ["How often does rash occur in people?"])
+    run = Run(DRUG, [DRUG], ["eng"], qs, "dev", {"why": "t"}, out_dir=tempfile.mkdtemp(), llm=llm)
+    for i in (1, 2):
+        run.state["records"][f"P{i}"] = {"id": f"P{i}", "year": "2000", "title": "t", "language": "eng"}
+    f = lambda p, text: {"paper": p, "question": "q1", "status": "verified", "species": "human", "secondary": False,
+                         "study_type": "observational study", "controlled": False, "read_from": "full text", "n": 500,
+                         "issues": [], "fact": text}
+    level, crit = run.confidence_detail([f("P1", "Rash in 1 in 1,500 prescriptions."), f("P2", "Rash in 2 per million users.")], "q1")
+    c = {x["name"]: x for x in crit}["Consistency"]
+    assert c["status"] == "unmet" and "fold" in c["detail"] and level == "low"
+
+
+def test_briefing_failure_and_retry():
+    run = run_pipeline()
+    real = run.llm.json
+    run.llm.json = lambda prompt, label="", **kw: None if label.startswith("brief") else real(prompt, label=label, **kw)
+    run.brief()
+    a = run.state["briefing"]["answers"]["q1"]
+    assert a["failed"] and "model service was busy" in a["answer"] and "Retry briefing" in a["answer"]
+    run.llm.json = real
+    run.retry_brief()
+    assert not run.state["briefing"]["answers"]["q1"]["failed"]
+    assert len(run.state["ledger"]) and run.state["history"]               # ledger reused, old briefing kept
+
+
+def test_model_fallback_when_busy():
+    import types as PT
+    import threading
+    import evidence_agent.llm as LL
+    from google.genai import types
+    old = LL.BACKOFF
+    LL.BACKOFF = [0, 0, 0]
+    try:
+        llm = LL.LLM.__new__(LL.LLM)
+        log = []
+
+        def gen(model, contents, config):
+            log.append(model)
+            if model == LL.MODEL_SETS["dev"][0]:
+                raise Exception("503 UNAVAILABLE high demand")
+            return PT.SimpleNamespace(text='{"ok": 1}')
+        llm.__dict__.update(_types=types, mode="dev", models=list(LL.MODEL_SETS["dev"]), live=list(LL.MODEL_SETS["dev"]),
+                            current=LL.MODEL_SETS["dev"][0], no_thinking=set(), calls=[], _lock=threading.Lock(),
+                            resting={}, client=PT.SimpleNamespace(models=PT.SimpleNamespace(generate_content=gen)))
+        assert llm.json("x", label="brief q1") == {"ok": 1} and log[-1] == LL.MODEL_SETS["dev"][1]
+    finally:
+        LL.BACKOFF = old
+
+
+def test_eras_from_earliest_literature():
+    counts = {1940: 1, 1950: 1, 1960: 9, 1970: 28, 1980: 107, 1990: 144, 2000: 496, 2010: 1705, 2020: 3778}
+    old = net.get_json
+    net.get_json = lambda url, params=None, **k: {"hitCount": counts.get(
+        int(re.search(r"PUB_YEAR:\[(\d+)", params["query"]).group(1)) // 10 * 10, 0)}
+    try:
+        eras, _ = EA.literature_eras([DRUG])
+    finally:
+        net.get_json = old
+    assert [e[2] for e in eras] == ["up to 1969", "1970s", "1980s", "1990s", "2000s", "2010s", "2020 onwards"]
 
 
 def test_estimate():

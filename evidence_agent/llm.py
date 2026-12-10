@@ -12,7 +12,8 @@ MODEL_SETS = {"final": ["gemma-4-31b-it", "gemma-4-26b-a4b-it"],     # gemma-3 m
 MODE_LABELS = {"dev": "Development (Gemini Flash-Lite)", "final": "Final (Gemma 4)"}
 BUSY = ["429", "RESOURCE_EXHAUSTED", "500", "INTERNAL", "503", "UNAVAILABLE", "504", "DEADLINE",
         "imed out", "imeout", "Connection", "RemoteProtocol"]
-BACKOFF = [8, 20]
+BACKOFF = [8, 20, 40]
+COOLDOWN_S = 600          # a model out of quota is skipped this long, then tried again (never dropped for good)
 
 
 def now():
@@ -41,6 +42,7 @@ class LLM:
         self.mode = mode
         self.models = list(MODEL_SETS[mode])
         self.live = list(self.models)
+        self.resting = {}                 # model -> time it may be tried again (quota exhausted)
         self.current = self.models[0]
         self.no_thinking = set()
         self.calls = call_log if call_log is not None else []
@@ -56,8 +58,11 @@ class LLM:
         types = self._types
         deadline = time.time() + max_seconds
         t_start, attempts, last = time.time(), 0, ""
-        for model in sorted(self.live, key=lambda m: m != self.current):
-            for attempt in range(len(BACKOFF) + 1):
+        order = sorted(self.live, key=lambda m: (time.time() < self.resting.get(m, 0), m != self.current))
+        for k, model in enumerate(order):
+            # with a fallback still to try, only short waits here: a busy model gets one quick retry, then the next
+            waits = BACKOFF[:1] if k < len(order) - 1 else BACKOFF
+            for attempt in range(len(waits) + 1):
                 if time.time() > deadline:
                     break
                 attempts += 1
@@ -74,14 +79,17 @@ class LLM:
                     if "thinking" in last.lower() and model not in self.no_thinking:
                         self.no_thinking.add(model)
                         continue
-                    if "404" in last or "NOT_FOUND" in last or "limit: 0" in last:
+                    if "404" in last or "NOT_FOUND" in last:
                         if model in self.live and len(self.live) > 1:
-                            self.live.remove(model)
+                            self.live.remove(model)       # the model doesn't exist for this key
+                        break
+                    if "limit: 0" in last:                 # no quota at all for this model right now
+                        self.resting[model] = time.time() + COOLDOWN_S
                         break
                     if not any(k in last for k in BUSY):
                         self._log(agent, label, "-", False, attempts, t_start, last)
                         raise RuntimeError(f"Model error: {last[:200]}")
-                    wait = BACKOFF[attempt] if attempt < len(BACKOFF) else None
+                    wait = waits[attempt] if attempt < len(waits) else None
                     if wait and time.time() + wait < deadline:
                         time.sleep(wait)
                     else:

@@ -250,13 +250,30 @@ def pick_passages(paras, names, keywords, max_chars=3500):
 
 
 # ---------- names: PubChem and ChEMBL ----------
-def pubchem_synonyms(drug, timeout=12):
-    data = net.get_json(f"{PUBCHEM}/compound/name/{urllib.parse.quote(drug)}/synonyms/JSON", timeout=timeout)
+def pubchem_synonyms(drug, timeout=12, max_records=4):
+    """Synonyms of every PubChem record the name matches (a drug's name often matches both its free form and its
+    salt), plus the parent compound's, merged in order. A medicine sold as a salt is often listed under the free
+    form with its common names marked '(Salt/Mix)'; names.clean_synonym strips that mark."""
+    q = urllib.parse.quote(drug)
+    data, parent = net.parallel(lambda u: net.get_json(u, timeout=timeout), [
+        f"{PUBCHEM}/compound/name/{q}/synonyms/JSON", f"{PUBCHEM}/compound/name/{q}/cids/JSON?cids_type=parent"],
+        deadline_s=timeout * 2)
+    out, cids = [], set()
     try:
-        info = data["InformationList"]["Information"]
-        return list(info[0].get("Synonym", [])) if info else []
-    except (TypeError, KeyError, IndexError):
-        return []
+        for info in (data or {}).get("InformationList", {}).get("Information", [])[:max_records]:
+            cids.add(info.get("CID"))
+            out += [x for x in info.get("Synonym", []) if x not in out]
+    except (TypeError, AttributeError):
+        pass
+    pcids = [c for c in ((parent or {}).get("IdentifierList") or {}).get("CID", []) if c not in cids][:1]
+    if pcids:
+        extra = net.get_json(f"{PUBCHEM}/compound/cid/{pcids[0]}/synonyms/JSON", timeout=timeout)
+        try:
+            for info in extra["InformationList"]["Information"]:
+                out += [x for x in info.get("Synonym", []) if x not in out]
+        except (TypeError, KeyError):
+            pass
+    return out
 
 
 def chembl_match(drug, timeout=15):
@@ -266,11 +283,22 @@ def chembl_match(drug, timeout=15):
     if data is None:
         return None
     want = drug.strip().lower()
-    for m in data.get("molecules") or []:
+    mols = data.get("molecules") or []
+    family = lambda m: ((m.get("molecule_hierarchy") or {}).get("parent_chembl_id") or m.get("molecule_chembl_id"))
+    for m in mols:
         syns = m.get("molecule_synonyms") or []
         names = [(m.get("pref_name") or "").lower()] + [(x.get("molecule_synonym") or "").lower() for x in syns]
         if want in names:
-            return {"chembl_id": m.get("molecule_chembl_id"), "max_phase": m.get("max_phase"),
-                    "type": m.get("molecule_type"), "name": m.get("pref_name"),
-                    "synonyms": [[x.get("molecule_synonym"), x.get("syn_type")] for x in syns if x.get("molecule_synonym")]}
+            # the parent compound and its salt forms are one medicine: merge their names (salt names flagged)
+            fam = family(m)
+            out, seen = [], set()
+            for mm in [m] + [x for x in mols if x is not m and family(x) == fam]:
+                salt = mm is not m and mm.get("molecule_chembl_id") != fam
+                for x in mm.get("molecule_synonyms") or []:
+                    n = x.get("molecule_synonym")
+                    if n and n.lower() not in seen:
+                        seen.add(n.lower())
+                        out.append([n, x.get("syn_type"), "salt form" if salt else ""])
+            return {"chembl_id": m.get("molecule_chembl_id"), "parent_id": fam, "max_phase": m.get("max_phase"),
+                    "type": m.get("molecule_type"), "name": m.get("pref_name"), "synonyms": out}
     return {}

@@ -15,7 +15,7 @@ import urllib.parse
 from . import net
 from .llm import LLM, now
 from .text import (words, overlap, numbers, to_num, dose_arithmetic_ok, is_second_hand, STUDY_TYPES,
-                   CONTROLLED, time_window)
+                   CONTROLLED, time_window, spread)
 from .sources import (epmc_search, epmc_references, epmc_enrich, full_text, pdf_text, pdf_chunks, pick_passages,
                       names_query, YEAR_NOW)
 from .literature import literature_eras, lang_name, lang_key, lang_query
@@ -28,7 +28,8 @@ STAGE_LABELS = {"scout": "Scout: searching every era and language", "triage": "T
                 "check": "Sceptic: checking every fact", "brief": "Briefing: writing the cited answers"}
 # triage_cap / read_cap: None means every paper (the default). A client can set a cap to limit time and cost.
 DEFAULTS = {"triage_cap": None, "triage_batch": 10, "min_foreign": 8, "read_cap": None, "page_size": 25,
-            "passage_chars": 3500, "overlap_threshold": 0.70, "min_n": {"human": 20, "animal": 10, "in vitro": None}, "enrich_max": 30,
+            "passage_chars": 3500, "overlap_threshold": 0.70, "min_n": {"human": 20, "animal": 10, "in vitro": None},
+            "consistency_ratio": 10, "enrich_max": 30,
             "model_workers": 2, "contact_email": "", "max_language_queries": 12, "sceptic_batch": 40,
             "brief_max_facts": 60, "page_size_names": 100, "resolver_url": "", "spend_limit_per_paper": 0.0}
 # Status of a paper with no free copy: NEEDED -> REQUESTED (the client marks it, saying how) -> RECEIVED (PDF uploaded)
@@ -37,30 +38,50 @@ ROUTES = {"publisher": "publisher site (pay per view or subscription)", "library
 SECONDS_PER_CALL = {"dev": 4, "final": 20}       # rough, for the estimate shown before a run
 HUMAN_WORDS = ["patients", "patient", "volunteers", "subjects", "women", "men", "clinical", "children", "healthy"]
 ISSUES = {"duplicate_of": "major", "conflicts_with": "major", "animal_not_human": "major", "per_kg_vs_total": "major",
-          "not_about_drug": "major", "overstated": "major", "single_small_study": "minor", "dose_unclear": "minor"}
+          "not_about_drug": "major", "overstated": "major", "single_small_study": "minor", "dose_unclear": "minor",
+          "heterogeneous": "minor"}
+
+
+NOT_A_FACT = re.compile(r"\b(?:does|do|did) not (?:report|mention|provide|state|describe|specify|give|include|contain)|"
+                        r"\b(?:is|are|was|were) not (?:reported|mentioned|provided|stated|described|specified|given)|"
+                        r"\bno (?:data|information|details?) (?:on|about|regarding|is|are|was)|"
+                        r"\b(?:cannot|could not|can't) be determined from|\bnot available in the (?:text|paper|abstract)", re.I)
+POPULATION_WORDS = re.compile(r"inhabitants|population|nationwide|registry|registries|database|person-?years|"
+                              r"prescriptions|catchment|served by|million|insured", re.I)
 
 
 def size_summary(facts):
-    """'3 studies, 164 subjects in total (people 120, animals 44); size not reported for 1': one size per paper
-    (the largest n any of its facts gives), summed."""
+    """'3 studies, 164 participants in total (people 120, animals 44); size not reported for 1; population-based:
+    1 study covering ~15M people'. One size per paper (the largest n its facts give). A population-wide study (a
+    region's inhabitants, a registry, a prescription database) is shown apart, never added to participants."""
     by_paper = {}
     for f in facts:
-        p = by_paper.setdefault(f["paper"], {"n": None, "species": f.get("species") or "human"})
+        p = by_paper.setdefault(f["paper"], {"n": None, "species": f.get("species") or "human", "population": False})
         if f.get("n") and (p["n"] or 0) < f["n"]:
             p["n"] = f["n"]
+        if POPULATION_WORDS.search(str(f.get("population") or "")) and (f.get("n") or 0) >= 10000:
+            p["population"] = True
     if not by_paper:
         return ""
-    known = [p for p in by_paper.values() if p["n"]]
+    pops = [p for p in by_paper.values() if p["population"]]
+    known = [p for p in by_paper.values() if p["n"] and not p["population"]]
     sp = {}
     for p in known:
         sp[p["species"]] = sp.get(p["species"], 0) + p["n"]
     names = {"human": "people", "animal": "animals", "in vitro": "lab samples"}
     out = plural(len(by_paper), "study", "studies")
     if known:
-        out += f", {sum(sp.values())} subjects in total (" + ", ".join(f"{names.get(k, k)} {v}" for k, v in sorted(sp.items())) + ")"
-    if len(known) < len(by_paper):
-        out += f"; size not reported for {len(by_paper) - len(known)}"
+        out += f", {sum(sp.values()):,} participants in total (" + ", ".join(f"{names.get(k, k)} {v:,}" for k, v in sorted(sp.items())) + ")"
+    unknown = len(by_paper) - len(known) - len(pops)
+    if unknown:
+        out += f"; size not reported for {unknown}"
+    if pops:
+        out += f"; population-based: {plural(len(pops), 'study', 'studies')} covering ~{human_number(sum(p['n'] for p in pops))} people"
     return out
+
+
+def human_number(n):
+    return f"{n / 1e6:.1f}M".replace(".0M", "M") if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e4 else f"{n:,}"
 
 
 def plural(n, one, many=None):
@@ -693,7 +714,8 @@ priority high = likely contains data answering a question.""", label="triage bat
     def reader_prompt(self, rec, qlist, keys):
         return f"""Read this paper and record ONLY facts that answer these questions about {self.drug}:
 {qlist}
-Use only the text below; no outside knowledge. If it answers none of them, return [].
+Use only the text below; no outside knowledge. If it answers none of them, return []. Never record what the
+paper does NOT report: leave it out.
 PAPER: {rec['title']} ({rec['year']})
 {self.source_text(rec)[:self.settings['passage_chars']]}
 Return a JSON list (max 5 facts):
@@ -712,6 +734,8 @@ Return a JSON list (max 5 facts):
             if not isinstance(f, dict) or not f.get("fact"):
                 continue
             key = question_key or (f.get("question") if f.get("question") in self.questions else None)
+            if NOT_A_FACT.search(str(f["fact"])):
+                continue                                     # "the paper does not report X" is not evidence
             if not key or not self.in_window(rec, key):
                 continue                                     # not a question, or outside the years it asks about
             n_sub, st = to_num(f.get("n")), str(f.get("study_type") or "other").lower()
@@ -816,6 +840,8 @@ code can't see. Each question's confirmed scope:
 {self.qlist()}
 Allowed issue codes only: {list(ISSUES)}. "not_about_drug" includes papers where the compound is only a
 lab reagent, research tool or a different substance. Use duplicate_of / conflicts_with with the other fact's label.
+Use heterogeneous (with the other fact's label) when results differ because of region, period, population, dose or
+method (e.g. per prescription vs per person-year), and say which in "why".
 FACTS:
 {listing or "(none)"}
 Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate_of", "other": "F3 or null", "why": "max 20 words"}}]""",
@@ -897,8 +923,23 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
                 f"largest: n={max(f['n'] for f in known)} (threshold " +
                 ", ".join(f"{sp} {sizes[sp]}" for sp in sorted({f.get('species') or 'human' for f in known})) + ")")
         conflicts = [f for f in inscope if any(str(i[1]).startswith("conflicts_with") for i in f["issues"])]
-        add("Consistency", "unknown" if len(papers) < 2 else ("unmet" if conflicts else "met"),
-            "only one study" if len(papers) < 2 else (f"{len(conflicts)} conflicting fact(s)" if conflicts else "no conflicts found"))
+        hetero = [f for f in inscope if any(str(i[1]).startswith("heterogeneous") for i in f["issues"])]
+        sp = spread([f"{f.get('fact') or ''} {f.get('dose') or ''}" for f in good])
+        wide = sp and sp.get("ratio") and sp["ratio"] >= self.settings["consistency_ratio"]
+        notes = []
+        if conflicts:
+            notes.append(f"{len(conflicts)} conflicting fact(s)")
+        if wide:
+            notes.append(f"comparable rates differ about {sp['ratio']:,.0f}-fold ({sp['kind']}: "
+                         f"'{sp['low'][:40]}' vs '{sp['high'][:40]}')")
+        if sp and len(sp["kinds"]) > 1:
+            notes.append("rates counted in different ways (" + ", ".join(sp["kinds"]) + "), not directly comparable")
+        if hetero:
+            notes.append(f"the Sceptic noted differences in region, period or method for {len(hetero)} fact(s)")
+        if len(papers) < 2:
+            add("Consistency", "unknown", "only one study" + (": " + "; ".join(notes) if notes else ""))
+        else:
+            add("Consistency", "unmet" if conflicts or wide else "met", "; ".join(notes) or "no conflicts or wide spread found")
         second = [f for f in good if f.get("secondary")]
         add("Directness", "unmet" if good and len(second) * 2 > len(good) else ("met" if first else "unknown"),
             f"{len(second)} of {len(good)} verified fact(s) second-hand" if good else "no verified facts")
@@ -1012,11 +1053,15 @@ built from several facts).
 Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1", "sentence": "max 30 words"}}] (max 6, spread over the years if you can),
 "confidence": "high|moderate|low", "caveat": "one sentence"}}"""
             allowed = self.allowed_numbers([f for f in facts.values() if f["status"] == "verified"], q)
-            got, removed = None, []
+            got, removed, failed, first = None, [], False, {}
             for attempt in range(2):                      # the numbers check; one retry naming the offending numbers
                 got = self.llm.json(prompt, label=f"brief {key}" + (" (retry: numbers)" if attempt else ""),
-                                    agent="Briefing") if facts else None
-                got = got if isinstance(got, dict) else {}
+                                    agent="Briefing", max_seconds=300) if facts else None
+                if facts and got is None:
+                    failed = attempt == 0                 # no model answered (busy) or no usable JSON
+                    got = first if attempt else {}        # a failed retry keeps the first answer (checked below)
+                    break
+                got = first = got if isinstance(got, dict) else {}
                 bad = self.unsupported(got, labels, facts, allowed)
                 if not bad or not facts:
                     break
@@ -1032,8 +1077,10 @@ Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1"
                     else:
                         pts.append({"fact": labels[p["f"]], "text": text})
             pts = pts[:6]
+            got = got if isinstance(got, dict) else {}
             answer = str(got.get("answer") or ("No checked evidence answers this yet." if not facts else
-                                               "The model gave no answer; see the evidence table."))
+                                               "The briefing couldn't be written because the model service was busy. "
+                                               "Use 'Retry briefing': it reuses the checked evidence below."))
             kept = []
             for sent in re.split(r"(?<=[.!?])\s+", answer.strip()):
                 (removed if numbers(sent) - allowed else kept).append(sent)
@@ -1044,7 +1091,7 @@ Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1"
             return key, {"question": q["text"], "answer": answer, "points": pts, "caveat": str(got.get("caveat") or ""),
                          "confidence": conf, "criteria": crit, "evidence_size": size_text,
                          "thresholds": {k: v for k, v in self.settings["min_n"].items() if v}, "model_confidence": got.get("confidence"),
-                         "scope": scope_text(q), "removed_for_numbers": removed,
+                         "scope": scope_text(q), "removed_for_numbers": removed, "failed": failed,
                          "fact_ids": list(facts), "gaps": self.gaps(key)}
 
         for res in net.parallel(one, list(self.questions), deadline_s=400, workers=self.settings["model_workers"]):
@@ -1052,6 +1099,11 @@ Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1"
                 answers[res[0]] = res[1]
         self.state["briefing"] = {"time": now(), "model": self.llm.current, "answers": answers}
         self.progress("Briefing", f"Briefing written for {len(answers)} question(s)")
+
+    def retry_brief(self):
+        """Write the briefing again from the ledger as it stands: no searching, reading or checking."""
+        self.brief()
+        self.save()
 
     # ---------- the Investigator ----------
     def gather_context(self, question, keywords, k_facts=10, k_papers=10):

@@ -553,6 +553,15 @@ def results(run):
         st.warning("Some stages had problems: " + "; ".join(f"{k}: {v}" for k, v in run.meta["errors"].items()))
     tabs = st.tabs(["Briefing", "Evidence", "Library", "Ask", "Run report", "Save"])
     with tabs[0]:
+        failed = [a for a in ((S.get("briefing") or {}).get("answers") or {}).values() if a.get("failed")]
+        if failed:
+            st.warning(f"The briefing for {len(failed)} question(s) couldn't be written: the model service was busy. "
+                       "Retry it below: it reuses the checked evidence, so nothing is searched or read again.")
+        if st.button("Retry briefing" if failed else "Rewrite the briefing", type="primary" if failed else "secondary",
+                     key="retry_brief", help="Writes the briefing again from the checked evidence (a few model requests)."):
+            with st.spinner("Writing the briefing from the checked evidence…"):
+                run.retry_brief()
+            st.rerun()
         st.markdown(EA.briefing_html(S), unsafe_allow_html=True)
     with tabs[1]:
         st.caption("Every fact the Reader recorded, with its status after the Sceptic's checks.")

@@ -182,3 +182,68 @@ def time_window(text, year_now):
     if m:
         return [1800, int(m.group(1)), m.group(0).strip()]
     return None
+
+
+# ---------- rates and frequencies, for the consistency check ----------
+_NUM = r"(\d[\d,]*(?:\.\d+)?)"
+_SCALE = {"hundred": 1e2, "thousand": 1e3, "million": 1e6, "billion": 1e9}
+
+
+def _f(x):
+    return float(x.replace(",", ""))
+
+
+def _kind(tail):
+    """What a rate is counted per, from the words after it."""
+    t = tail.lower()
+    if re.search(r"person[- ]?days?|patient[- ]?days?|days? of (?:use|exposure)|per day", t):
+        return "per person-day"
+    if re.search(r"(?:person|patient)[- ]?(?:years?|yrs?)|per year|a year|annually|/year|per annum", t):
+        return "per person-year"
+    if re.search(r"week", t):
+        return "per person-week"
+    return "per person or exposure"
+
+
+def rates(text):
+    """Frequencies stated in a text, as (value as a proportion, what it is counted per, the words matched):
+    '1:1439 prescriptions', '1 in 1,500', '1 case per 1431', '0.56 to 0.96 cases per million inhabitants per year',
+    '0.46-1.63 per million person-days', '3 per 100,000', '2.5%'. Pure code; used to spot large disagreements."""
+    t = str(text or "")
+    out = []
+    for m in re.finditer(r"\b1\s*(?::|in|case\s+(?:in|per)|per)\s*" + _NUM + r"\b(.{0,40})", t, re.I):
+        n = _f(m.group(1))
+        if n >= 10:
+            out.append((1 / n, _kind(m.group(2)), m.group(0).strip()))
+    rx = (_NUM + r"(?:\s*(?:-|–|to)\s*" + _NUM + r")?\s*(?:cases?|events?|episodes?)?\s*per\s+"
+          r"(?:(100|1,?000|10,?000|100,?000|1,?000,?000)|(hundred|thousand|million|billion))\b(.{0,50})")
+    for m in re.finditer(rx, t, re.I):
+        scale = _f(m.group(3)) if m.group(3) else _SCALE[m.group(4).lower()]
+        for g in (m.group(1), m.group(2)):
+            if g:
+                out.append((_f(g) / scale, _kind(m.group(5)), m.group(0).strip()))
+    for m in re.finditer(_NUM + r"\s*%(.{0,40})", t):
+        if re.search(r"incidence|risk|rate|frequency|of (?:patients|people|users|subjects|participants)|developed|occurred",
+                     t[max(0, m.start() - 60):m.end() + 40], re.I):
+            v = _f(m.group(1))
+            if 0 < v <= 100:
+                out.append((v / 100, "per person or exposure", m.group(0).strip()))
+    return out
+
+
+def spread(facts_text):
+    """Largest disagreement among comparable rates across texts: {"ratio", "low", "high", "kind", "kinds"} or None.
+    Rates are compared only with rates counted the same way (per person, per person-year, per person-day)."""
+    found = [r for t in facts_text for r in rates(t) if r[0] > 0]
+    if not found:
+        return None
+    kinds = sorted({k for _, k, _ in found})
+    best = None
+    for k in kinds:
+        vals = [r for r in found if r[1] == k]
+        if len(vals) >= 2:
+            lo, hi = min(vals), max(vals)
+            ratio = hi[0] / lo[0]
+            if not best or ratio > best["ratio"]:
+                best = {"ratio": ratio, "low": lo[2], "high": hi[2], "kind": k}
+    return dict(best or {"ratio": None}, kinds=kinds)

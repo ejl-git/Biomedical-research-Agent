@@ -127,12 +127,16 @@ _HUMAN_Q = re.compile(r"\b(patients?|people|humans?|volunteers?|adults?|child(re
 _ANIMAL_Q = re.compile(r"\b(animals?|mice|mouse|rats?|dogs?|rabbits?|preclinical|in vivo|murine|rodents?|primates?)\b", re.I)
 
 
+_VITRO_Q = re.compile(r"\b(in vitro|cells?|cell lines?|cell cultures?|tissue cultures?|organoids?|assays?)\b", re.I)
+
+
 def default_scope(text):
     """Code's reading of a question, used when the model gives no answer."""
     w = time_window(text, YEAR_NOW)
-    h, a = bool(_HUMAN_Q.search(text)), bool(_ANIMAL_Q.search(text))
-    pop = "human" if h and not a else "animal" if a and not h else "human and animal" if h and a else "any"
-    return {"interpretation": text, "population": pop, "species": sorted(ALLOWED_SPECIES[pop]), "from_year": w[0] if w else None, "to_year": w[1] if w else None,
+    found = {sp for sp, rx in (("human", _HUMAN_Q), ("animal", _ANIMAL_Q), ("in vitro", _VITRO_Q)) if rx.search(text)}
+    pop = population_of(found) if found else "any"
+    return {"interpretation": text, "population": pop, "species": sorted(found or ALLOWED_SPECIES["any"]),
+            "population_from": "code: the question names it" if found else None, "from_year": w[0] if w else None, "to_year": w[1] if w else None,
             "years_from": f"code: '{w[2]}'" if w else None, "study_types": [], "outcome": "", "assumptions": [],
             "ambiguities": [], "by": "code"}
 
@@ -145,7 +149,8 @@ def interpret_question(llm, drug, text):
     got = llm.json(f"""Today's date is {today()}. A client asked an evidence-review service this question about {drug}:
 "{text}"
 State how the question should be read, without narrowing it beyond what it says. The population is "any" (people,
-animals and lab studies) unless the question itself limits it. Relative years ("the last 10 years") count back from
+animals and lab studies) unless the question itself limits it: "in people", "patients", "humans", "children" mean
+"human"; "in animals", "mice", "rats" mean "animal". Relative years ("the last 10 years") count back from
 today's date. If it gives no years, from_year and to_year are null.
 Return JSON: {{"interpretation": "the question restated precisely, max 30 words",
 "population": "any|human|animal|in vitro|human and animal",
@@ -162,10 +167,13 @@ Return JSON: {{"interpretation": "the question restated precisely, max 30 words"
     years = [got.get("from_year"), got.get("to_year")]
     years = [int(y) if isinstance(y, (int, float)) or str(y).isdigit() else None for y in years]
     pop = pop if pop in POPULATIONS else base["population"]
-    if base["population"] == "any" and pop != "any":
+    if base["population_from"]:
+        pop = base["population"]          # the question names its population ("in people"): code's reading wins
+    elif pop != "any":
         pop = "any"                       # the question doesn't limit the population, so neither does the model
     out = {"interpretation": str(got.get("interpretation") or text)[:300],
-           "population": pop, "species": sorted(ALLOWED_SPECIES[pop]), "proposed_population": pop,
+           "population": pop, "species": base["species"] if base["population_from"] else sorted(ALLOWED_SPECIES[pop]),
+           "proposed_population": pop, "population_from": base["population_from"],
            "from_year": base["from_year"] or years[0], "to_year": base["to_year"] or (years[1] or (YEAR_NOW if years[0] else None)),
            "years_from": base["years_from"] or ("model" if years[0] or years[1] else None),
            "study_types": [t for t in got.get("study_types") or [] if t in STUDY_TYPES],
@@ -204,7 +212,11 @@ def scope_text(q):
     """One line restating the confirmed scope, for prompts and the briefing."""
     sc = q.get("scope") or {}
     w = q.get("window")
-    parts = [f"population: {POPULATIONS.get(sc.get('population'), POPULATIONS['any']).lower()}",
+    sp = sc.get("species") or sorted(ALLOWED_SPECIES.get(sc.get("population") or "any", ALLOWED_SPECIES["any"]))
+    pop = ("all: people, animals and lab studies" if set(sp) == ALLOWED_SPECIES["any"] else
+           ", ".join(SPECIES[x].lower() for x in ("human", "animal", "in vitro") if x in sp) +
+           (" only" if len(sp) == 1 else ""))
+    parts = [f"population: {pop}",
              f"years: {w[0]}-{min(w[1], YEAR_NOW)}" if w else "years: all",
              "study types: " + (", ".join(sc["study_types"]) if sc.get("study_types") else "all")]
     if sc.get("outcome"):

@@ -86,10 +86,10 @@ def detect_languages(names, sample=300, deadline_s=60):
     return sorted(out, key=lambda x: x["name"].lower())
 
 
-def literature_eras(names, window=None, max_eras=10, min_share=0.03, deadline_s=60):
+def literature_eras(names, window=None, max_eras=10, min_papers=10, deadline_s=60):
     """Eras cut from the compound's own publication record, a decade at a time: Europe PMC counts per decade (in
-    parallel), limited to the question's years if it names them. Each decade with a fair share of the papers is its
-    own era; sparse decades are merged into their neighbour, and at most max_eras eras are kept (the smallest
+    parallel), limited to the question's years if it names them, else from the compound's earliest literature. Each
+    decade with at least min_papers papers is its own era; sparser decades are merged into their neighbour, and at most max_eras eras are kept (the smallest
     neighbours are merged first). Returns (eras, decade counts); a general fallback if Europe PMC doesn't answer.
     Each era is [from_year, to_year, label]."""
     q = names_query(names)
@@ -109,7 +109,7 @@ def literature_eras(names, window=None, max_eras=10, min_share=0.03, deadline_s=
     if not total:
         return [[lo_year if window else 1800, 2100, "all years"]], []
     eras = [list(d) for d in decades]
-    floor = max(5, total * min_share)
+    floor = min_papers                                    # a decade with fewer papers joins its neighbour
     k = 0
     while k < len(eras) - 1:                              # sparse decades join the next one
         if eras[k][2] < floor:

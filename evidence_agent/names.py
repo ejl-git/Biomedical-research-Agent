@@ -32,10 +32,31 @@ def readability(s):
     return (2 * (t != t.upper() and t != t.lower()) + (t != t.upper()) + bool(re.search(r"[\s\-,()]", t)), -len(t))
 
 
+# Registry marks that are not part of a name: '(Salt/Mix)', '(TN)', and form words such as 'free base' or 'anhydrous'
+_MARKS = re.compile(r"\s*\((?:salt/mix|tn|van|8ci|9ci|ban|usan|inn|jan)\)\s*$", re.I)
+_FORM_WORDS = re.compile(r"(?:[\s,]+(?:free(?:\s+(?:base|acid))?|anhydrous|anhydrate|hydrate|monohydrate|"
+                         r"dihydrate|racemic|racemate))+\s*$", re.I)
+SALT_WORDS = re.compile(r"\b(sodium|potassium|calcium|magnesium|lithium|zinc|hydrochloride|hcl|hydrobromide|"
+                        r"sulfate|sulphate|mesylate|mesilate|maleate|fumarate|tartrate|citrate|acetate|phosphate|"
+                        r"besylate|tosylate|succinate|lactate|bromide|chloride|nitrate|salt|ester)\b", re.I)
+
+
+def registry_marks(s):
+    """(name without registry marks, True if the registry marked it as a salt or mixture name)."""
+    t = str(s or "").strip()
+    salt = bool(re.search(r"\(salt/mix\)", t, re.I))
+    for _ in range(3):
+        t2 = _FORM_WORDS.sub("", _MARKS.sub("", t)).strip().rstrip("-;,:. ").strip()
+        if t2 == t:
+            break
+        t = t2
+    return t, salt
+
+
 def clean_synonym(s):
     """The cleaned name if it reads like a drug name (INN, chemical, trade or other-script name), else None.
     'xyzonum [INN-Latin]' becomes 'xyzonum'; trailing ';' and CAS-index '.beta.' are tidied."""
-    t = _QUALIFIER.sub("", str(s or "")).strip().strip('"')
+    t = _QUALIFIER.sub("", registry_marks(s)[0]).strip().strip('"')
     t = re.sub(r"\.(alpha|beta|gamma|delta|omega|dl|d|l)\.", r"\1", t, flags=re.I)   # CAS index style '.beta.'
     t = re.sub(r"[\s;,:.]+$", "", t).strip()
     low = t.lower()
@@ -70,7 +91,7 @@ def gather_names(drug, deadline_s=20):
     pubchem = pubchem or []
     out, seen = [{"name": drug, "source": "the name you typed", "tick": True, "kind": "typed"}], {name_key(drug): 0}
 
-    def add(name, source, tick, kind=None):
+    def add(name, source, tick, kind=None, salt_form=False):
         """Same name in another case or punctuation: keep one entry, in its most readable form."""
         if not name:
             return
@@ -80,24 +101,32 @@ def gather_names(drug, deadline_s=20):
             if old["kind"] != "typed" and readability(name) > readability(old["name"]):
                 old["name"] = name
             old["tick"] = old["tick"] or tick
+            old["salt_form"] = old.get("salt_form", False) or salt_form
             old.setdefault("variants", []).append(name)
             return
         seen[k] = len(out)
-        out.append({"name": name, "source": source, "tick": tick, "kind": kind})
+        out.append({"name": name, "source": source, "tick": tick, "kind": kind, "salt_form": salt_form})
 
-    for name, kind in (chembl or {}).get("synonyms") or []:
-        kind = str(kind or "OTHER").upper()
+    for item in (chembl or {}).get("synonyms") or []:
+        name, kind = item[0], str(item[1] or "OTHER").upper()
+        salt = len(item) > 2 and bool(item[2])
         if kind not in _CHEMBL_USED:
             continue
         name = str(name).strip()
         cleaned = name if kind == "RESEARCH_CODE" and 3 <= len(name) <= 20 else clean_synonym(name)
-        add(cleaned, "ChEMBL " + kind.lower().replace("_", " "), kind in _CHEMBL_DEFAULT_TICK, kind)
+        add(cleaned, "ChEMBL " + kind.lower().replace("_", " ") + (" (salt form)" if salt else ""),
+            kind in _CHEMBL_DEFAULT_TICK, kind, salt)
     first_pubchem = 0
-    for s in pubchem:
-        c = clean_synonym(s)
-        if c and name_key(c) not in seen:
-            first_pubchem += 1
-            add(c, "PubChem", not chembl and first_pubchem <= 3)    # no ChEMBL entry: tick PubChem's first names
+    for raw in pubchem:
+        for part in re.split(r"\s*;\s*", str(raw)):                 # 'X sodium ;Y' is two names
+            c = clean_synonym(part)
+            salt = registry_marks(part)[1]
+            if c and name_key(c) not in seen:
+                first_pubchem += 1
+                add(c, "PubChem" + (" (salt/mixture record)" if salt else ""), not chembl and first_pubchem <= 3,
+                    salt_form=salt)
+            elif c:
+                add(c, "PubChem", False, salt_form=salt)
     return {"names": out, "pubchem_found": bool(pubchem), "chembl": chembl, "pubchem_count": len(pubchem)}
 
 
@@ -145,7 +174,9 @@ names with catalogue labels, depositor notes and other substances. Sort each one
 - chemical: systematic, IUPAC, CAS-index or semi-systematic chemical names of this same substance
 - abbreviation: short forms and acronyms
 - code: research or development codes that papers cite (letters plus digits)
-- related: a salt, hydrate, ester, isotope-labelled form, derivative or mixture, not the substance itself
+- related: a name that itself names a salt, ester, hydrate, isotope-labelled form or derivative (e.g. contains
+  "sodium", "hydrochloride", "ester"). A medicine's common or brand name is generic or trade even when the registry
+  lists it under the salt form the medicine is sold as.
 - junk: not a usable name for this substance: catalogue or depositor labels, product numbers, list fragments,
   several names run together, or a different substance
 NAMES:
@@ -168,13 +199,16 @@ Return JSON with only the N labels: {{"generic": [], "trade": [], "foreign": [],
                 e["cls"], e["cls_by"] = labels[i], "model"
             else:
                 e["cls"], e["cls_by"] = guess_class(e), "code"
+            if e["cls"] == "related" and not SALT_WORDS.search(e["name"]):
+                e["cls"], e["cls_by"] = "generic", e["cls_by"] + ", code: a salt form's common name"
             kind = str(e.get("kind") or "").upper()
             if kind in ("INN", "USAN", "BAN", "JAN", "TRADE_NAME") and e["cls"] == "junk":
                 e["cls"], e["cls_by"] = _CHEMBL_CLASS[kind], "ChEMBL"      # an official name is never excluded
     for e in entries:
         if e.get("kind") == "typed":
             e["cls"], e["cls_by"] = "typed", "you"
-        e["tick"] = e["cls"] in TICK_BY_DEFAULT
+        e["tick"] = e["cls"] in TICK_BY_DEFAULT and not (
+            e["cls"] == "generic" and e.get("kind") != "typed" and re.search(r"\d|\bacid\b|\b(?:mono|di|tri)?hydr", e["name"], re.I))
         e["representative"] = False
     chem = [e for e in entries if e["cls"] == "chemical"]
     if chem:                      # the shortest readable chemical name stands for the rest
