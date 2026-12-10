@@ -1,88 +1,174 @@
-"""Hymecromone evidence agent: the agents and checks from the notebook, packaged for the Space."""
-import os
-# ---- settings (from notebook cell 2) ----
-DRUG = "hymecromone"
+"""Drug evidence agent (v4.2): the agents and checks from the Colab notebook (drug_evidence_agent_v4_2.ipynb), packaged
+for the Streamlit app. Works for any drug: the drug, the brief's questions and the model mode are inputs, not settings.
 
-# ---------- THE BRIEF: the questions you've been asked to answer (add more later, e.g. pharmacokinetics) ----------
-QUESTIONS = {
-    "adverse_events": "What adverse events or side effects have been reported in people given hymecromone?",
-    "dosing":         "What doses, routes and regimens of hymecromone have been given to people?",
+Nothing runs at import. The app (or a script) calls, in order:
+  set_mode("dev" | "final")            which model family answers (one codebase, the model is the only switch)
+  check_scope(drug, questions)         scope guard: is it a drug or compound, are the questions about its evidence?
+  suggest_names()                      PubChem synonyms, filtered by code, checked in Europe PMC, picked by the model
+  start_run(names, sources)            the reviewer's confirmed names; loads or creates the saved run for this drug
+  ask(question)                        the Investigator (refuses off-topic questions unless force=True)
+activate(config) replays all of that from a saved config without network calls (the app does this on every rerun).
+"""
+import os, time, json, re, textwrap, datetime, hashlib, html, io, difflib, threading, urllib.parse
+import xml.etree.ElementTree as ET
+import requests
+from google import genai
+from google.genai import types
+
+# =====================================================================================================================
+# Settings (notebook cell 2). Everything that depends on the drug or the mode is set by the functions further down.
+# =====================================================================================================================
+# THE BRIEF: question templates. {DRUG} is filled in with the drug. Keys that match QUESTION_KEYWORDS in the tools
+# section (adverse_events, dosing, pharmacokinetics, interactions) get keyword support; other keys get their keywords
+# and search terms from the model during the scope check (fallback: the question's own words).
+QUESTION_TEMPLATES = {
+    "adverse_events": "What adverse events or side effects have been reported in people given {DRUG}?",
+    "dosing":         "What doses, routes and regimens of {DRUG} have been given to people?",
 }
 
-# Names the Scout searches with (English, chemical, Italian/French and trade names)
-NAMES = ["hymecromone", "4-methylumbelliferone", "7-hydroxy-4-methylcoumarin", "beta-methylumbelliferone",
-         "imecromone", "hymécromone", "Cantabiline", "Himecol"]
+# DRUG NAMES: profile names + MANUAL_NAMES + PubChem synonyms (code-filtered, checked in Europe PMC, optionally picked
+# by the model). The reviewer confirms or edits the list before anything is searched. It is saved with the run.
+MANUAL_NAMES = []             # names you always want searched, e.g. ["Glucophage"]
+AUTO_SYNONYMS = True          # False = only the profile names + MANUAL_NAMES
+SYNONYM_MODEL_PASS = True     # True = the model picks the useful names from the candidates (it can't add new ones)
+MAX_NAMES = 12                # most names the Scout searches with
+
+# SCOPE GUARD: keeps the system on drugs and their evidence ("french fries" is refused). The drug must resolve in
+# PubChem or ChEMBL, or the model must judge it a real drug or compound (obscure and investigational compounds pass),
+# and each question must be about that compound's evidence. ask() questions are checked the same way.
+# The reviewer can override a refusal (the app shows an override button; in code: ask(q, force=True)).
+SCOPE_GUARD = True
+ALLOW_OUT_OF_SCOPE = False
+
+# OPTIONAL DRUG-SPECIFIC EXTRAS (hymecromone is the worked example). A drug with no profile gets the general defaults:
+# no extra exclusion words, and a general Triage instruction to drop lab-reagent or different-substance papers.
+DRUG_PROFILES = {
+    "hymecromone": {
+        "names": ["hymecromone", "4-methylumbelliferone", "7-hydroxy-4-methylcoumarin", "beta-methylumbelliferone",
+                  "imecromone", "hymécromone", "Cantabiline", "Himecol"],
+        "match_terms": ["methylumbelliferone"],
+        "enrich_terms": ["methylumbelliferone", "umbelliferone"],
+        "exclude_words": ["fluoresc", "substrate", "umbelliferyl", "glucosidase", "galactosidase", "glucuronidase",
+                          "assay", "sulfatase", "phosphatase activity", "enzyme activity"],
+        "exclude_note": "4-methylumbelliferone is also a common laboratory fluorescent reagent; such papers are irrelevant.",
+        "exclude_label": "Lab-reagent uses of 4-MU flagged and removed",
+        "scout_hint": "Older work was often published in Italian and French.",
+        "examples": ["What is the name of the 2026 paper where the dose goes up to 3600 mg per day?",
+                     "Has hymecromone been given to children, and at what dose?",
+                     "Were liver problems reported in any of the older Italian or French studies?"],
+    },
+}
+
 LANGUAGES = {"eng": "English", "ita": "Italian", "fre": "French", "ger": "German", "spa": "Spanish"}
 ERAS = [(1900, 1969, "1950s-60s"), (1970, 1994, "1970-94"), (1995, 2019, "1995-2019"), (2020, 2100, "2020+ (COVID era)")]
 
-# ---------- MODEL SWITCH ----------
+# MODEL SWITCH: chosen in the app before anything else runs.
 # "dev"   = fast Gemini Flash models on the same API key, for building and testing
 # "final" = Gemma 4, for the run you submit (the report checks that no other model answered)
-MODEL_MODE = os.environ.get("MODEL_MODE", "dev")   # Space variable: "dev" (Flash-Lite) or "final" (Gemma)
 MODEL_SETS = {"final": ["gemma-4-31b-it", "gemma-4-26b-a4b-it"],     # gemma-3 models return 404 on the free key
               "dev":   ["gemini-3.5-flash-lite", "gemini-3.8-flash"]}  # Flash-Lite first: far higher free daily limit
-MODELS = MODEL_SETS[MODEL_MODE]
+MODE_LABELS = {"dev": "Development (Gemini Flash-Lite)", "final": "Final (Gemma 4)"}
 
-CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "student@ucdconnect.ie")   # Unpaywall needs a real-looking email (no account needed)
+CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "student@ucdconnect.ie")   # Unpaywall needs a real-looking email
 
-# ---------- Run control ----------
-RUN_NAME = "hymecromone_v4"   # one saved run per name and mode
-SAVE_TO_DRIVE = True          # saves progress and the PDF library to Google Drive
-START_FRESH = False           # True = ignore any saved run with this name
-RERUN = set()                 # e.g. {"triage"} to redo a stage
-AUTO_APPROVE = False          # True = skip the approval prompt for library requests (demo runs only)
+# Run control (the app never prompts: library requests are drafted and wait for approval in the notebook)
+AUTO_APPROVE = False
+RERUN = set()
 
-# ---------- Size of the run (small = fast; raise these when the design is settled) ----------
-TRIAGE_CAP = 40               # papers the Triage agent looks at (about 1 model call per 10 papers)
+# Size of the run
+TRIAGE_CAP = 40
 TRIAGE_BATCH = 10
-MIN_FOREIGN = 8               # at least this many non-English papers in the triage set (if the Scout found them)
-READ_CAP = 8                  # papers the Reader reads in depth (1 model call each)
-SEARCH_PAGE_SIZE = 25         # results per Europe PMC search
-ENRICH_MAX = 20               # reference-list papers to look up abstracts for
-ENRICH_BUDGET_S = 90          # stop looking up abstracts after this many seconds
+MIN_FOREIGN = 8
+READ_CAP = 8
+SEARCH_PAGE_SIZE = 25
+ENRICH_MAX = 20
+ENRICH_BUDGET_S = 90
 PASSAGE_CHARS = 3500          # max characters of each paper the Reader sees
-ENABLE_OCR = False            # True = OCR scanned PDFs dropped in the inbox (installs Tesseract; slow)
+ENABLE_OCR = False
 OCR_MAX_PAGES = 8
 OVERLAP_THRESHOLD = 0.70      # a quote must share 70% of its words with 1-3 consecutive sentences of its paper
 REQUEST_TIMEOUT_S = 90
 MAX_SECONDS_PER_CALL = 180
 
-
-# ---- core for the Hugging Face Space (replaces notebook cell 3: no Colab, no Drive) ----
-import os, time, json, re, textwrap, datetime, hashlib, html
-from google import genai
-from google.genai import types
-import pandas as pd
-
-def now():
-    return datetime.datetime.now().isoformat(timespec="seconds")
-
-# Persistent storage (/data) if the Space has it; otherwise a local folder (reset when the Space restarts)
+# Storage: persistent /data if the host has it, otherwise a local folder (reset when the app restarts).
 OUT_DIR = "/data/run" if os.path.isdir("/data") and os.access("/data", os.W_OK) else "run"
 os.makedirs(OUT_DIR, exist_ok=True)
-STATE_FILE = f"{OUT_DIR}/state.json"
-SEED_FILE = "state.json"                     # optional: your Colab run's state.json uploaded next to app.py
-LIBRARY_DIR = f"{OUT_DIR}/library"
-INBOX_DIR = f"{LIBRARY_DIR}/inbox"
-os.makedirs(INBOX_DIR, exist_ok=True)
 
+# One lock for everything that switches or changes the module's globals (the app may serve several browser tabs).
+LOCK = threading.RLock()
 
-# ---- from notebook 03_core.py ----
-import os, time, json, re, textwrap, datetime, hashlib
+# ---- Mode- and drug-dependent globals (placeholders until set_mode / set_drug / start_run) ----
+MODEL_MODE, MODELS, LLM, PAUSE_S = None, [], "", 0
+CURRENT = {"agent": "Setup", "model": "-"}
+LIVE_MODELS = []
+NO_THINKING_CFG = set()
+client = None
+DRUG, QUESTIONS, PROFILE, RUN_NAME = "", {}, {}, None
+MATCH_TERMS, ENRICH_TERMS, EXCLUDE_WORDS, REAGENT_WORDS = [], [], [], []
+EXCLUDE_NOTE = EXCLUDE_LABEL = SCOUT_HINT = ""
+EXAMPLE_QUESTIONS = []
+NAMES, DRUG_TERMS, ENRICH_TITLE_TERMS = [], [], []
+SCOPE, NAME_SOURCES, NAME_INFO, PUBCHEM_RAW = None, {}, {}, []
+EXTRA_SCOUT_TERMS, PASSAGE_KEYWORDS = {}, []
+RUN_DIR = STATE_FILE = LIBRARY_DIR = INBOX_DIR = None
+SEED_FILE = "state.json"      # optional: a Colab run's state.json committed next to the app (used if it is the same drug)
+STATE, LOADED_FROM = {}, None
+_RUNS = {}                    # (run name, mode) -> (state, loaded from): runs already open in this process
+_ACTIVE = None                # the config activate() last applied
 
-from google import genai
-
-from google.genai import types
 
 def now():
     return datetime.datetime.now().isoformat(timespec="seconds")
 
-STATE_FILE = f"{OUT_DIR}/state.json"
 
-LIBRARY_DIR = f"{OUT_DIR}/library"
+def run_name_for(drug):
+    """Notebook cell 2: the run name comes from the drug (hymecromone -> "hymecromone_v4", as in v4.1)."""
+    return (re.sub(r"[^a-z0-9]+", "_", str(drug).strip().lower()).strip("_") or "drug") + "_v4"
 
-INBOX_DIR = f"{LIBRARY_DIR}/inbox"
 
+def set_mode(mode):
+    """The model switch. Creates the model client (the key comes from the GOOGLE_API_KEY environment variable)."""
+    global MODEL_MODE, MODELS, LIVE_MODELS, LLM, PAUSE_S, client
+    if mode not in MODEL_SETS:
+        raise ValueError(f"mode must be one of {list(MODEL_SETS)}")
+    if mode == MODEL_MODE:
+        return
+    MODEL_MODE, MODELS = mode, list(MODEL_SETS[mode])
+    LIVE_MODELS = list(MODELS)
+    CURRENT["model"] = MODELS[0]
+    LLM = "Gemma" if mode == "final" else "Gemini Flash-Lite (dev)"
+    PAUSE_S = 0 if mode == "dev" else 3
+    key = os.environ.get("GOOGLE_API_KEY")
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(       # no key: no client (the app says so)
+        timeout=REQUEST_TIMEOUT_S * 1000, retry_options=types.HttpRetryOptions(attempts=1))) if key else None
+
+
+def set_drug(drug, templates=None):
+    """Notebook cell 2's drug-derived settings: questions, profile extras, examples and run name."""
+    global DRUG, QUESTIONS, PROFILE, RUN_NAME, MATCH_TERMS, ENRICH_TERMS, EXCLUDE_WORDS, REAGENT_WORDS
+    global EXCLUDE_NOTE, EXCLUDE_LABEL, SCOUT_HINT, EXAMPLE_QUESTIONS
+    DRUG = re.sub(r"\s+", " ", str(drug)).strip()
+    if not DRUG:
+        raise ValueError("Type a drug name first.")
+    QUESTIONS = {k: str(v).replace("{DRUG}", DRUG) for k, v in (templates or QUESTION_TEMPLATES).items()}
+    PROFILE = DRUG_PROFILES.get(DRUG.lower(), {})
+    MATCH_TERMS = PROFILE.get("match_terms", [])
+    ENRICH_TERMS = PROFILE.get("enrich_terms", [])
+    EXCLUDE_WORDS = PROFILE.get("exclude_words", [])
+    REAGENT_WORDS = EXCLUDE_WORDS          # v4.2: drug-specific (empty for a drug with no profile)
+    EXCLUDE_NOTE = PROFILE.get("exclude_note",
+        f"Papers where {DRUG} (or one of its names) is used only as a laboratory reagent, research tool or assay substrate, "
+        f"or where a name refers to a different substance, are irrelevant: mark them reagent_only.")
+    EXCLUDE_LABEL = PROFILE.get("exclude_label", "Off-target uses (lab reagent, research tool, different substance) flagged and removed")
+    SCOUT_HINT = PROFILE.get("scout_hint", "Older work may not be in English: try names in other languages and trade names.")
+    EXAMPLE_QUESTIONS = PROFILE.get("examples", [
+        f"Has {DRUG} been given to children, and at what dose?",
+        f"Were liver problems reported in people taking {DRUG}?",
+        f"Were any adverse events reported in the older non-English studies of {DRUG}?"])
+    RUN_NAME = run_name_for(DRUG)
+
+
+# ---- core: saved state, audit trail, and one robust model client (notebook cell 3) ----
 def new_state():
     return {"meta": {"run": RUN_NAME, "mode": MODEL_MODE, "models": MODELS, "questions": QUESTIONS, "created": now()},
             "done": [],              # finished stages
@@ -117,15 +203,10 @@ def banner(agent, text=""):
 
 STAGES = ["scout", "triage", "library", "read", "check", "brief"]
 
-CURRENT = {"agent": "Setup", "model": MODELS[0]}
 
-LIVE_MODELS = list(MODELS)
 
-NO_THINKING_CFG = set()
 
-LLM = "Gemma" if MODEL_MODE == "final" else "Gemini Flash (dev)"
 
-PAUSE_S = 0 if MODEL_MODE == "dev" else 3
 
 BACKOFF = [10, 20, 40]
 
@@ -208,34 +289,8 @@ def ask_json(prompt, label="", max_seconds=MAX_SECONDS_PER_CALL):
 
 
 
-def _load():
-    for path in (STATE_FILE, SEED_FILE):
-        if os.path.exists(path):
-            s = json.load(open(path))
-            for k, v in new_state().items():
-                s.setdefault(k, v)
-            s.setdefault("asks", [])
-            return s, path
-    s = new_state(); s["asks"] = []
-    return s, None
 
-STATE, LOADED_FROM = _load()
-client = genai.Client(api_key=os.environ.get("GOOGLE_API_KEY"), http_options=types.HttpOptions(
-    timeout=REQUEST_TIMEOUT_S * 1000, retry_options=types.HttpRetryOptions(attempts=1)))
-CURRENT = {"agent": "Setup", "model": MODELS[0]}
-LIVE_MODELS = list(MODELS)
-NO_THINKING_CFG = set()
-LLM = "Gemma" if MODEL_MODE == "final" else "Gemini Flash-Lite (dev)"
-PAUSE_S = 0 if MODEL_MODE == "dev" else 3
-
-
-# ---- from notebook 04_tools.py ----
-import requests, difflib, html, io
-
-import xml.etree.ElementTree as ET
-
-import pandas as pd
-
+# ---- tools (notebook cell 4) ----
 HEADERS = {"User-Agent": "legacy-lit-agent-student-project/4.0"}
 
 EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest"
@@ -448,8 +503,6 @@ QUESTION_KEYWORDS = {
     "interactions": ["interaction", "co-administ", "concomitant", "combination", "inhibit", "cyp"],
 }
 
-PASSAGE_KEYWORDS = sorted({k for q in QUESTIONS for k in QUESTION_KEYWORDS.get(q, [])} |
-                          {"patients", "volunteers", "subjects", "clinical", "trial"})
 
 def fetch_passages(pmcid, names):
     """Download an open-access full text and keep only the paragraphs most about dosing, safety and PK."""
@@ -529,7 +582,445 @@ def pick_passages(paras, names, max_chars=None):
     return "\n\n".join(p for i, p in sorted(keep))
 
 
-# ---- from notebook 05_agent_loop.py ----
+
+# ---- scope check, drug names and question keywords (notebook cell 4b, v4.2) ----
+PUBCHEM = "https://pubchem.ncbi.nlm.nih.gov/rest/pug"
+_CODE_PREFIXES = ("unii", "chembl", "chebi", "dtxsid", "dtxcid", "nsc", "akos", "mfcd", "zinc", "schembl", "bdbm",
+                  "einecs", "ec ", "cas", "smr", "mls", "brd", "kbio", "spectrum", "prestwick", "bspbio", "ccg", "ncgc",
+                  "tox21", "nci", "inchi", "wln", "brn", "lopac", "opera", "hms", "pubchem", "dsstox", "ksc", "ls-",
+                  "hy-", "cs-", "sbi-", "db0", "d0", "c0", "q", "bidd", "gtpl", "hsdb", "caswell", "epa", "fema",
+                  "ai3", "ccris", "rtecs", "starbld", "str", "sr-", "ab0", "ac-", "ae-", "am", "as-", "bcp", "bp-",
+                  "ft-", "nc0", "s0", "st0", "sy0", "tl-", "z-", "w-", "en300", "mcule", "vu0", "idi1", "bim-", "abl")
+_QUALIFIER = re.compile(r"\s*[\[(][^\])]*\b(inn|usan|usp|jan|ban|dcf|dcit|mart|who|vandf|latin|spanish|french|"
+                        r"german|italian|iso|mi|hsdb|ep|jp|nf)\b[^\])]*[\])]\s*$", re.I)
+_REGISTRY_WORDS = re.compile(r"\b(standard|reference|analytical|certified|solution|secondary|grade|mixture|"
+                             r"radiolabel\w*|monograph)\b|%", re.I)
+
+def clean_synonym(s):
+    """Code filter: the cleaned name if it reads like a drug name (INN, chemical or trade name), else None.
+    Registry qualifiers such as 'hymecromonum [INN-Latin]' are stripped to 'hymecromonum'."""
+    t = _QUALIFIER.sub("", str(s)).strip()
+    low = t.lower()
+    if not 4 <= len(t) <= 60:
+        return None
+    if re.fullmatch(r"\d{2,7}-\d{2}-\d", t):                       # CAS number
+        return None
+    if re.fullmatch(r"[A-Z]{1,6}[- _]?\d[\w-]*", t):               # codes like NSC 9408, ABC-123, D01234
+        return None
+    if re.fullmatch(r"[A-Z0-9-]{1,6}", t):                          # short all-caps abbreviations (ambiguous, e.g. 4-MU)
+        return None
+    if sum(ch.isdigit() for ch in t) > max(3, len(t) // 3):         # mostly digits
+        return None
+    if low.startswith(_CODE_PREFIXES) and re.search(r"\d", t):     # registry and catalogue ids
+        return None
+    if _REGISTRY_WORDS.search(t) or "[" in t or "]" in t:
+        return None
+    if not re.search(r"[A-Za-zÀ-ÿ]{4}", t):                         # needs a real word in it
+        return None
+    return t
+
+def pubchem_synonyms(drug):
+    """PubChem's synonym list for the drug (first matching compound), or [] if unreachable / unknown."""
+    url = f"{PUBCHEM}/compound/name/{urllib.parse.quote(drug)}/synonyms/JSON"
+    r = _get(url, tries=2, timeout=20)
+    if not r:
+        return []
+    try:
+        info = r.json()["InformationList"]["Information"]
+        return list(info[0].get("Synonym", [])) if info else []
+    except (ValueError, KeyError, IndexError):
+        return []
+
+def dedupe(names):
+    seen, out = set(), []
+    for n in names:
+        n = str(n).replace('"', "").strip()
+        key = n.lower()
+        if n and key not in seen:
+            seen.add(key); out.append(n)
+    return out
+
+def epmc_hits(name):
+    """How many Europe PMC records mention this exact name (None if Europe PMC didn't answer)."""
+    r = _get(f"{EPMC}/search", {"query": f'"{name}"', "format": "json", "resultType": "lite", "pageSize": 1}, tries=2)
+    try:
+        return int(r.json().get("hitCount", 0)) if r else None
+    except ValueError:
+        return None
+
+def candidate_names(drug, known, raw, max_candidates=40):
+    kept = [c for c in map(clean_synonym, raw) if c]
+    cands = [n for n in dedupe(kept) if n.lower() not in {k.lower() for k in known}]
+    return raw, cands[:max_candidates]
+
+def model_pick(drug, known, cands_with_hits, k):
+    """Model chooses from the candidates only; anything it invents is dropped by code. None if no model answer."""
+    listing = "\n".join(f"- {n} ({h if h is not None else '?'} Europe PMC records)" for n, h in cands_with_hits)
+    got = ask_json(f"""You are building the search name list for a literature review of the drug {drug} in humans.
+Names already in the list: {", ".join(known)}.
+Candidate names from PubChem, with how many Europe PMC records mention each:
+{listing}
+Pick at most {k} candidates that a reviewer should search with: the generic name in other languages, common chemical
+names used in papers, and trade (brand) names. Leave out salts or forms already covered by a name in the list,
+ambiguous abbreviations, names that also mean a different substance, and registry or catalogue codes.
+Return JSON: {{"keep": ["exact candidate names"], "why": "one sentence"}}""", label="names: pick synonyms")
+    if not isinstance(got, dict):
+        return None
+    allowed = {n.lower(): n for n, _ in cands_with_hits}
+    return [allowed[str(x).lower()] for x in (got.get("keep") or []) if str(x).lower() in allowed][:k]
+
+def build_names():
+    known = dedupe([DRUG] + PROFILE.get("names", []) + MANUAL_NAMES)
+    sources = {n: ("profile" if n in PROFILE.get("names", []) else "you") for n in known}
+    sources[known[0]] = "drug"
+    info = {"pubchem_raw": 0, "pubchem_candidates": 0, "used_model": False, "fallback": None}
+    names = list(known)
+    room = max(0, MAX_NAMES - len(known))
+    if AUTO_SYNONYMS and room:
+        raw = PUBCHEM_RAW
+        raw, cands = candidate_names(DRUG, known, raw)
+        info["pubchem_raw"], info["pubchem_candidates"] = len(raw), len(cands)
+        if not raw:
+            info["fallback"] = "PubChem unreachable or drug not found: using profile names + MANUAL_NAMES"
+            print("PubChem gave no synonyms (unreachable, or not a small-molecule name it knows). "
+                  "Falling back to the profile names + MANUAL_NAMES.")
+        else:
+            print(f"PubChem: {len(raw)} synonyms -> {len(cands)} look like names after removing codes. "
+                  f"Checking each against Europe PMC...")
+            with_hits = []
+            for n in cands:
+                with_hits.append((n, epmc_hits(n)))
+                time.sleep(0.2)
+            with_hits = [(n, h) for n, h in with_hits if h != 0]          # names no paper uses are dropped
+            with_hits.sort(key=lambda x: -(x[1] or 0))
+            picked = model_pick(DRUG, known, with_hits, room) if SYNONYM_MODEL_PASS and with_hits else None
+            if picked is not None:
+                info["used_model"] = True
+                how = "PubChem, picked by model"
+            else:
+                picked = [n for n, _ in with_hits][:room]                  # no model: most-used names first
+                how = "PubChem, most-cited"
+            hits = dict(with_hits)
+            for n in picked:
+                sources[n] = f"{how}, {hits.get(n)} records"
+            names = dedupe(known + picked)
+    # the notebook asks the reviewer here (confirm_names); the app shows the list for confirmation instead
+    return names, {n: sources.get(n, "you") for n in names}, info
+
+
+# ---------- A. scope guard ----------
+CHEMBL = "https://www.ebi.ac.uk/chembl/api/data"
+
+def chembl_match(drug):
+    """ChEMBL molecule whose preferred name or synonym is the drug (covers biologics PubChem may miss).
+    Returns a dict for a match, {} if ChEMBL answered with no match, None if ChEMBL didn't answer."""
+    r = _get(f"{CHEMBL}/molecule/search.json", {"q": drug, "limit": 10}, tries=2, timeout=20)
+    if not r:
+        return None
+    try:
+        mols = r.json().get("molecules") or []
+    except ValueError:
+        return None
+    want = drug.strip().lower()
+    for m in mols:
+        names = [(m.get("pref_name") or "").lower()] + [(x.get("molecule_synonym") or "").lower()
+                                                         for x in (m.get("molecule_synonyms") or [])]
+        if want in names:
+            return {"chembl_id": m.get("molecule_chembl_id"), "max_phase": m.get("max_phase"),
+                    "type": m.get("molecule_type"), "name": m.get("pref_name")}
+    return {}
+
+CLINICAL_WORDS = sorted({k for ks in QUESTION_KEYWORDS.values() for k in ks if len(k) > 3} | {
+    "patient", "clinical", "trial", "drug", "medicine", "treatment", "therapy", "efficacy", "pharmacolog", "pregnan",
+    "child", "paediatric", "pediatric", "elderly", "mechanism", "indication", "approved", "formulation", "study",
+    "studies", "human", "volunteer", "disease", "contraindicat", "overdose", "prescri", "regulat"})
+
+def code_on_topic(text, names=None):
+    """Light code check, used only when the model can't answer: mentions the drug or a clinical word."""
+    low = str(text).lower()
+    return any(n.lower() in low for n in (names or [DRUG])) or any(w in low for w in CLINICAL_WORDS)
+
+def _as_bool(v):
+    if isinstance(v, str):
+        return {"true": True, "yes": True, "false": False, "no": False}.get(v.strip().lower())
+    return v if isinstance(v, bool) else None
+
+def _terms(xs, n):
+    out = []
+    for x in xs or []:
+        x = str(x).replace('"', "").strip()
+        if 2 < len(x) <= 40 and x.lower() not in [o.lower() for o in out]:
+            out.append(x)
+    return out[:n]
+
+QWORD_STOP = set("what which when where were was have has had been given reported people patients person does there "
+                 "their about with from into this that these those than more most much many some used using use any "
+                 "and the for how who why are can could should would".split())
+
+def fallback_terms(question, names):
+    """No model: the question's own content words become its keywords and search terms."""
+    low_names = " ".join(names).lower()
+    ws = [w for w in re.findall(r"[a-z][a-z-]{3,}", question.lower()) if w not in QWORD_STOP and w not in low_names]
+    ws = list(dict.fromkeys(ws))
+    return ws[:5], ws[:12]
+
+def scope_check(drug, questions, pubchem_found, chembl):
+    """One model request: is the drug a real drug/compound, is each question about its evidence, and search terms
+    for question keys the tools cell has no keywords for. Code makes the final call (see below)."""
+    qlist = "\n".join(f"- {k}: {v}" for k, v in questions.items())
+    got = ask_json(f"""You are the scope guard for a tool that reviews the published evidence on drugs and pharmaceutical
+compounds (approved, withdrawn, old, investigational, natural products and biologics).
+1. Is "{drug}" a drug, medicine, pharmaceutical or biologically active compound that could have a clinical or
+pharmacological literature? Foods, dishes, people, jobs, places, sports, vehicles, everyday objects and general topics
+are NOT. Obscure, old, regional or investigational compounds ARE in scope: when unsure, say true.
+2. For each question: is it about this compound's evidence (clinical use, safety, adverse events, dosing,
+pharmacokinetics, interactions, efficacy, mechanism, special populations, history or regulation)? Comparisons with
+other treatments are in scope. Also give up to 6 Europe PMC search terms and up to 12 short lowercase keywords likely
+to appear in passages that answer it (do not include the drug's names).
+Questions:
+{qlist}
+Return JSON: {{"drug_ok": true, "kind": "approved drug|investigational drug|natural compound|biologic|chemical|not a drug or compound",
+"why": "max 15 words", "questions": {{"<key>": {{"on_topic": true, "why": "max 15 words", "search_terms": [], "keywords": []}}}}}}""",
+                   label="scope guard")
+    got = got if isinstance(got, dict) else {}
+    model_drug = _as_bool(got.get("drug_ok"))
+    registry = bool(pubchem_found or chembl)
+    if registry:
+        drug_ok, why = True, "found in " + " and ".join(x for x, ok in [("PubChem", pubchem_found), ("ChEMBL", chembl)] if ok)
+    elif model_drug is True:
+        drug_ok, why = True, f"not in PubChem/ChEMBL, but the model judged it to be a drug or compound ({got.get('kind', '?')}): {got.get('why', '')}"
+    elif model_drug is False:
+        drug_ok, why = False, f"not in PubChem or ChEMBL, and the model says: {got.get('why') or got.get('kind')}"
+    else:
+        drug_ok, why = None, "not in PubChem or ChEMBL (or they couldn't be reached), and no model answer"
+    qres = {}
+    for k, text in questions.items():
+        a = (got.get("questions") or {}).get(k) or {}
+        on = _as_bool(a.get("on_topic"))
+        by = "model"
+        if on is None:
+            on, by = code_on_topic(text, [drug] + PROFILE.get("names", []) + MANUAL_NAMES), "code (no model answer)"
+        fs, fk = fallback_terms(text, [drug] + PROFILE.get("names", []))
+        qres[k] = {"on_topic": on, "by": by, "why": str(a.get("why") or "")[:120],
+                   "search_terms": _terms(a.get("search_terms"), 6) or fs,
+                   "keywords": [t.lower() for t in _terms(a.get("keywords"), 12)] or fk}
+    return {"drug": drug, "questions": dict(questions), "drug_ok": drug_ok, "drug_why": why,
+            "kind": got.get("kind"), "chembl": chembl, "pubchem": pubchem_found, "question_checks": qres, "time": now()}
+
+
+# =====================================================================================================================
+# Run setup for the app (notebook cell 4b's module-level steps, as functions with no input() prompts)
+# =====================================================================================================================
+BASE_QUESTION_KEYWORDS = {k: list(v) for k, v in QUESTION_KEYWORDS.items()}
+_SEARCH_DOC = search_europepmc.__doc__
+
+
+def _scratch_state():
+    """Holds model calls and trace lines made before a run is open (scope check, name picking); start_run keeps them."""
+    return {"meta": {}, "calls": [], "trace": []}
+
+
+STATE = _scratch_state()
+
+
+def scope_refusals(scope):
+    """The scope guard's verdict as plain messages for the reviewer (empty list = in scope). Notebook: guard_fail()."""
+    if not scope:
+        return []
+    msgs = []
+    drug = scope["drug"]
+    if scope["drug_ok"] is False:
+        msgs.append(f'"{drug}" does not look like a drug or pharmaceutical compound ({scope["drug_why"]}).')
+    elif scope["drug_ok"] is None:
+        msgs.append(f'"{drug}" could not be confirmed as a drug or compound ({scope["drug_why"]}). Check the spelling.')
+    off = {k: c for k, c in scope["question_checks"].items() if not c["on_topic"]}
+    if off:
+        msgs.append("These questions aren't about the drug's evidence: " + "; ".join(
+            f'"{scope["questions"][k]}" ({c["why"] or c["by"]})' for k, c in off.items()))
+    return msgs
+
+
+def check_scope(drug, templates=None):
+    """Scope guard for a new drug: PubChem, ChEMBL and one model request. Returns the SCOPE dict, with 'refusals'."""
+    global SCOPE, PUBCHEM_RAW, STATE, _ACTIVE
+    with LOCK:
+        set_drug(drug, templates)
+        if STATE.get("meta", {}).get("run"):                    # a run is open: keep setup calls out of it
+            STATE = _scratch_state()
+        _ACTIVE = None
+        CURRENT["agent"] = "Scope guard"
+        PUBCHEM_RAW = pubchem_synonyms(DRUG)
+        SCOPE = scope_check(DRUG, QUESTIONS, bool(PUBCHEM_RAW), chembl_match(DRUG))
+        SCOPE["refusals"] = scope_refusals(SCOPE)
+        SCOPE["pubchem_raw"] = PUBCHEM_RAW
+        STATE["trace"].append({"time": now(), "agent": "Scope guard", "model": CURRENT["model"], "action": "checked",
+                               "detail": {k: v for k, v in SCOPE.items() if k not in ("question_checks", "pubchem_raw")}})
+        CURRENT["agent"] = "Setup"
+        return SCOPE
+
+
+def _use_scope(scope):
+    """Make a scope check (possibly from another browser tab's turn) the current one."""
+    global SCOPE, PUBCHEM_RAW, STATE, _ACTIVE
+    if scope is None:
+        return
+    set_drug(scope["drug"], scope["questions"])
+    SCOPE, PUBCHEM_RAW = scope, scope.get("pubchem_raw") or []
+    if STATE.get("meta", {}).get("run"):
+        STATE = _scratch_state()
+    _ACTIVE = None
+
+
+def override_scope(scope, reason="overridden by reviewer"):
+    """The reviewer overrides a refusal; the override is saved with the run."""
+    scope["overridden"] = reason
+    return scope
+
+
+def apply_question_keywords(scope):
+    """Cell 4b, part B: question keys the tools section doesn't know get keywords and search terms from the scope check."""
+    global QUESTION_KEYWORDS, EXTRA_SCOUT_TERMS, PASSAGE_KEYWORDS
+    QUESTION_KEYWORDS = {k: list(v) for k, v in BASE_QUESTION_KEYWORDS.items()}
+    EXTRA_SCOUT_TERMS = {}
+    for k, c in ((scope or {}).get("question_checks") or {}).items():
+        if k not in QUESTION_KEYWORDS:
+            QUESTION_KEYWORDS[k] = c["keywords"]
+            EXTRA_SCOUT_TERMS[k] = [f'"{t}"' if " " in t else t for t in c["search_terms"]]
+    for k, text in QUESTIONS.items():                          # no scope check (e.g. an old run): the question's words
+        if k not in QUESTION_KEYWORDS:
+            QUESTION_KEYWORDS[k] = fallback_terms(text, [DRUG] + PROFILE.get("names", []))[1]
+    PASSAGE_KEYWORDS = sorted({kw for q in QUESTIONS for kw in QUESTION_KEYWORDS.get(q, [])} |
+                              {"patients", "volunteers", "subjects", "clinical", "trial"})
+
+
+def suggest_names(scope=None):
+    """Cell 4b, part C, steps 1-4: the candidate name list and where each name came from. The reviewer confirms it."""
+    with LOCK:
+        _use_scope(scope)
+        CURRENT["agent"] = "Setup"
+        return build_names()
+
+
+def _apply_names(names, sources=None, info=None):
+    global NAMES, NAME_SOURCES, NAME_INFO, DRUG_TERMS, ENRICH_TITLE_TERMS
+    NAMES = dedupe([DRUG] + [str(n) for n in names or [] if str(n).strip()])   # the drug's own name is always searched
+    NAME_SOURCES = {n: (sources or {}).get(n, "you") for n in NAMES}
+    NAME_INFO = info or {}
+    DRUG_TERMS = dedupe(NAMES + MATCH_TERMS)                   # terms that count as "the paper names the drug"
+    ENRICH_TITLE_TERMS = dedupe(NAMES + ENRICH_TERMS)
+    search_europepmc.__doc__ = _SEARCH_DOC.replace(            # the search tool's example uses this drug's names
+        'hymecromone OR "4-methylumbelliferone"', " OR ".join(f'"{n}"' if " " in n or "-" in n else n for n in NAMES[:2]))
+    apply_question_keywords(SCOPE)
+
+
+def _read_state(path):
+    s = json.load(open(path))
+    for k, v in new_state().items():
+        s.setdefault(k, v)
+    s.setdefault("asks", [])
+    return s
+
+
+def run_drug(data):
+    """Which drug a saved run is for (v4.2 runs store it; older runs only have a run name like 'hymecromone_v4')."""
+    meta = (data or {}).get("meta") or {}
+    return meta.get("drug") or re.sub(r"_v\d+$", "", str(meta.get("run") or "")).replace("_", " ").strip()
+
+
+def _open_run():
+    """One saved run per drug and mode (as in the notebook). Reuses a run already open in this process."""
+    global STATE, LOADED_FROM, RUN_DIR, STATE_FILE, LIBRARY_DIR, INBOX_DIR
+    RUN_DIR = f"{OUT_DIR}/{RUN_NAME}_{MODEL_MODE}"
+    STATE_FILE, LIBRARY_DIR = f"{RUN_DIR}/state.json", f"{RUN_DIR}/library"
+    INBOX_DIR = f"{LIBRARY_DIR}/inbox"
+    os.makedirs(INBOX_DIR, exist_ok=True)
+    key = (RUN_NAME, MODEL_MODE)
+    if key not in _RUNS:
+        state, src = None, None
+        if os.path.exists(STATE_FILE):
+            state, src = _read_state(STATE_FILE), STATE_FILE
+        elif os.path.exists(SEED_FILE):
+            try:
+                seed = _read_state(SEED_FILE)
+                if run_name_for(run_drug(seed) or "?") == RUN_NAME:
+                    state, src = seed, SEED_FILE
+            except (ValueError, OSError):
+                pass
+        if state is None:
+            state = new_state()
+            state["asks"] = []
+        _RUNS[key] = (state, src)
+    STATE, LOADED_FROM = _RUNS[key]
+    CURRENT["agent"] = "Setup"
+
+
+def start_run(names, sources=None, info=None, scope=None):
+    """The reviewer has confirmed the names: open (or create) this drug's run and save the scope check and names."""
+    global _ACTIVE
+    with LOCK:
+        _use_scope(scope)
+        pending = STATE if not STATE.get("meta", {}).get("run") else _scratch_state()
+        _apply_names(names, sources, info)
+        _open_run()
+        STATE["calls"] += pending.get("calls", [])
+        STATE["trace"] += pending.get("trace", [])
+        if SCOPE:
+            STATE["meta"]["scope"] = {k: v for k, v in SCOPE.items() if k != "pubchem_raw"}
+            if SCOPE.get("overridden"):
+                log("Scope guard", SCOPE["overridden"], SCOPE.get("refusals"))
+        STATE["meta"].update({"drug": DRUG, "questions": QUESTIONS})
+        STATE["meta"]["names"] = {"drug": DRUG, "names": NAMES, "sources": NAME_SOURCES, "info": NAME_INFO, "time": now()}
+        log("Setup", "drug names confirmed", STATE["meta"]["names"])
+        save_state()
+        _ACTIVE = None
+        return STATE
+
+
+def config():
+    """Everything needed to rebuild the current run with activate(), with no network or model calls."""
+    scope = {k: v for k, v in SCOPE.items() if k != "pubchem_raw"} if SCOPE else None
+    return {"mode": MODEL_MODE, "drug": DRUG, "templates": dict(QUESTIONS), "scope": scope,
+            "names": list(NAMES), "sources": dict(NAME_SOURCES), "info": dict(NAME_INFO)}
+
+
+def activate(cfg):
+    """Switch the module to a saved config (the app calls this on every rerun, so each browser tab keeps its own drug)."""
+    global SCOPE, _ACTIVE
+    key = json.dumps(cfg, sort_keys=True, default=str)
+    with LOCK:
+        if key == _ACTIVE:
+            return
+        set_mode(cfg["mode"])
+        set_drug(cfg["drug"], cfg.get("templates"))
+        SCOPE = cfg.get("scope")
+        _apply_names(cfg.get("names") or [], cfg.get("sources"), cfg.get("info"))
+        _open_run()
+        _ACTIVE = key
+
+
+def load_run_data(data):
+    """Replace the current run with an uploaded state.json, if it is a run for the same drug. Returns a note."""
+    if not (isinstance(data, dict) and "ledger" in data and "records" in data):
+        raise ValueError("it has no evidence ledger or paper records")
+    other = run_drug(data)
+    if other and run_name_for(other) != RUN_NAME:
+        raise ValueError(f'that run is for "{other}", not "{DRUG}". Start a new drug and type "{other}" to load it')
+    with LOCK:
+        for k, v in new_state().items():
+            data.setdefault(k, v)
+        data.setdefault("asks", [])
+        STATE.clear(); STATE.update(data)
+        save_state()
+    mode = (data.get("meta") or {}).get("mode")
+    return (f"Note: this run was made in {MODE_LABELS.get(mode, mode)} mode; new answers will come from "
+            f"{MODE_LABELS[MODEL_MODE]}.") if mode and mode != MODEL_MODE else ""
+
+
+def show_answer(entry):
+    """Notebook: displays the answer card. Here: a text summary (the app renders answer_html itself)."""
+    print(("REFUSED: " if entry.get("refused") else "") + str(entry.get("answer") or entry.get("missing")))
+
+# ---- the tool-calling agent loop (notebook cell 5) ----
 def tools_as_declarations(funcs):
     return [types.Tool(function_declarations=[
         types.FunctionDeclaration.from_callable(client=client._api_client, callable=f) for f in funcs])]
@@ -575,15 +1066,12 @@ def run_agent(name, instructions, tools, max_steps=6):
     return ""
 
 
-# ---- from notebook 09_triage.py ----
-REAGENT_WORDS = ["fluoresc", "substrate", "umbelliferyl", "glucosidase", "galactosidase", "glucuronidase", "assay",
-                 "sulfatase", "phosphatase activity", "enzyme activity"]
-
+# ---- triage helpers (notebook cell 7) ----
 HUMAN_WORDS = ["patients", "patient", "volunteers", "subjects", "man", "women", "men", "clinical", "children"]
 
 def names_drug(rec):
     text = (rec.get("title", "") + " " + rec.get("abstract", "")).lower()
-    return any(n.lower() in text for n in NAMES) or "methylumbelliferone" in text
+    return any(n.lower() in text for n in DRUG_TERMS)   # v4.2: names + profile match_terms
 
 def prefilter_score(rec):
     """Cheap code score so the model's attention goes to the papers most likely to answer the brief."""
@@ -656,10 +1144,27 @@ def reading_level(rec):
     return "abstract only" if rec.get("abstract") else "title only"
 
 
-# ---- from notebook 15_check.py ----
+# ---- Sceptic checks (notebook cell 11) ----
 ISSUES = {  # what the Sceptic agent may raise (anything else is ignored); severity decides the fact's status
     "duplicate_of": "major", "conflicts_with": "major", "animal_not_human": "major", "per_kg_vs_total": "major",
     "not_about_drug": "major", "overstated": "major", "single_small_study": "minor", "dose_unclear": "minor"}
+
+REVIEW_WORDS = re.compile(r"\b(review|overview|appraisal|meta-analys[ie]s|we summari[sz]e|this article (discusses|summari[sz]es)|"
+                          r"current evidence|state of the art|perspective)\b", re.I)
+CITED_RESULT = re.compile(r"\b(a|an|one|another|previous|earlier|recent|prior)\s+(\w+\s+){0,3}(trial|study|studies|report)s?\s+"
+                          r"(\w+\s+){0,4}(reported|showed|found|demonstrated|observed)\b|\b(has|have) been (reported|well tolerated|shown)\b", re.I)
+
+def is_second_hand(rec, f):
+    """v4.1: a fact counts as second-hand if the Reader says so, if the paper looks like a review (metadata, title or
+    the start of the abstract), or if the fact/quote describes another study's result. Missing a review title alone
+    let a review's trial result count as first-hand in the dev run, so three signals are used instead of one."""
+    if f.get("first_hand") is False or f.get("study_type") == "review":
+        return True
+    if "Review" in str(rec.get("pub_types")):
+        return True
+    if REVIEW_WORDS.search(f"{rec.get('title') or ''} {(rec.get('abstract') or '')[:600]}"):
+        return True
+    return bool(CITED_RESULT.search(f"{f.get('fact') or ''} {f.get('quote') or ''}"))
 
 def dose_arithmetic_ok(f):
     """Each mg/day value must follow from the written dose: a number in it (in mg, or g x 1000), times 1-4 doses a day."""
@@ -670,7 +1175,6 @@ def dose_arithmetic_ok(f):
     ok = lambda t: any(abs(t - x * u * k) < 0.5 for x in nums for u in (1, 1000) for k in (1, 2, 3, 4))
     return all(ok(t) for t in targets)
 
-FAKE_QUOTE = "Three patients receiving hymecromone 1200 mg daily died of acute hepatic failure within six weeks."
 
 
 # ---- from notebook 17_brief.py ----
@@ -693,8 +1197,12 @@ TD = 'style="padding:5px 8px;border-top:1px solid #e3e3e3;vertical-align:top;tex
 
 TH = 'style="padding:5px 8px;text-align:left;font-size:11px;color:#555;border-bottom:1px solid #ccc"'
 
+def qtext(q):
+    """A brief question's wording (a loaded run's briefing may use questions that differ from the current ones)."""
+    return QUESTIONS.get(q) or (STATE.get("meta", {}).get("questions") or {}).get(q) or q
+
 def render_briefing():
-    """The briefing as (html, text). Used by the notebook and by the Hugging Face app."""
+    """The briefing as (html, text). Used by the notebook and by the Streamlit app."""
     if not STATE.get("briefing"):
         return "<i>No briefing yet.</i>", ""
     B = STATE["briefing"]
@@ -772,14 +1280,14 @@ def render_briefing():
             changed = (f"<div style='font-size:11px;color:#1565c0;margin-top:4px'>Since {prev['time']}: {len(added)} new fact(s), "
                        f"{len(gone)} removed{', answer updated' if prev['answers'].get(q, {}).get('answer') != a['answer'] else ''}.</div>")
         sections.append(
-            f'<div style="margin:14px 0 6px;font-size:14px;font-weight:700">{_e(QUESTIONS[q])} '
+            f'<div style="margin:14px 0 6px;font-size:14px;font-weight:700">{_e(qtext(q))} '
             f'<span style="display:inline-block;margin-left:6px;padding:1px 8px;border-radius:9px;font-size:11px;color:{fg};'
             f'background:{bg}">{a["confidence"]} confidence</span></div>'
             f'<div>{_e(a["answer"])}</div><ul style="margin:6px 0 4px 18px;padding:0">{pts}</ul>{extra}'
             + (f'<div style="font-size:12px;color:#555"><i>{_e(a["caveat"])}</i></div>' if a["caveat"] else "")
             + (f'<div style="font-size:12px;color:#8a5a00;margin-top:4px"><b>Still missing:</b> {_e("; ".join(gaps))}</div>' if gaps else "")
             + changed)
-        text_lines += [f"\n{QUESTIONS[q]} [{a['confidence']} confidence]", f"  {a['answer']}"] + qlines
+        text_lines += [f"\n{qtext(q)} [{a['confidence']} confidence]", f"  {a['answer']}"] + qlines
         if gaps:
             text_lines.append("  Still missing: " + "; ".join(gaps))
 
@@ -801,7 +1309,7 @@ def render_briefing():
     return BRIEFING_HTML, BRIEFING_TEXT
 
 
-# ---- from notebook 18b_ask.py ----
+# ---- Investigator (notebook cell 13) ----
 import html as _html
 
 def _words(t):
@@ -902,6 +1410,7 @@ PAPER: {rec['title']} ({rec['year']})
 Return a JSON list (max 4): [{{"fact": "one sentence", "species": "human|animal|in vitro", "study_type": one of {STUDY_TYPES},
 "population": "...", "n": integer or null, "route": "... or null", "dose_text": "as written or null",
 "dose_mg_per_day_min": number or null, "dose_mg_per_day_max": number or null,
+"first_hand": true if this paper's own study, false if reporting another study's result,
 "quote": "one sentence copied word for word from the paper"}}]""", label=f"investigator: read {rec['year']}", max_seconds=240)
         k = 0
         for f in facts if isinstance(facts, list) else []:
@@ -919,7 +1428,11 @@ Return a JSON list (max 4): [{{"fact": "one sentence", "species": "human|animal|
                     "dose_mg_per_day": to_num(f.get("dose_mg_per_day_min")),
                     "dose_mg_per_day_max": to_num(f.get("dose_mg_per_day_max")) or to_num(f.get("dose_mg_per_day_min")),
                     "quote": f.get("quote"), "read_from": reading_level(rec), "read_by": CURRENT["model"],
-                    "status": "verified", "issues": [], "overlap": overlap(f.get("quote") or "", source_text(rec)), "added": now()}
+                    "status": "verified", "issues": [], "overlap": overlap(f.get("quote") or "", source_text(rec)), "added": now(),
+                    "first_hand": f.get("first_hand") is not False}
+            if is_second_hand(rec, fact):                          # v4.1: same second-hand check as the Sceptic
+                fact["secondary"] = True
+                fact["issues"].append(("code", "second-hand: reported from another study, check the original", "minor"))
             if numbers(fact["dose"]) and not numbers(fact["dose"]) <= numbers(source_text(rec)):
                 fact["status"] = "challenged"; fact["issues"].append(("code", "dose numbers not found in the paper", "major"))
             fact["mgday_ok"] = dose_arithmetic_ok(fact)
@@ -934,13 +1447,37 @@ Return a JSON list (max 4): [{{"fact": "one sentence", "species": "human|animal|
         time.sleep(PAUSE_S)
     return log_lines, read
 
-def ask(question, max_new_papers=3, search=True, show=True):
-    """Ask anything. Answers from the ledger and pool first; investigates (searches, reads) only if needed."""
+def ask(question, max_new_papers=3, search=True, show=True, force=False):
+    """Ask anything about the drug. Answers from the ledger and pool first; investigates (searches, reads) only if needed.
+    v4.2: off-topic questions (e.g. "french fries") are refused before any search; force=True overrides."""
     banner("Investigator", question)
     CURRENT["agent"] = "Investigator"
-    plan = ask_json(f"""A reviewer asks about {DRUG}: "{question}"
-Give search help. Return JSON: {{"keywords": [up to 6 words or short phrases, include synonyms], "needs_human_data": true/false}}""",
+    plan = ask_json(f"""A reviewer asks about {DRUG} (also known as {", ".join(NAMES[:6])}): "{question}"
+First decide if the question is in scope: is it about {DRUG} as a drug or compound (clinical use, safety, adverse
+events, dosing, pharmacokinetics, interactions, efficacy, mechanism, special populations, history, regulation, or the
+papers about it)? Comparisons with other treatments are in scope. Unrelated topics (food, sport, people, general
+knowledge, requests to do something else) are not. When unsure, say true.
+Then give search help. Return JSON: {{"in_scope": true/false, "why": "max 15 words",
+"keywords": [up to 6 words or short phrases, include synonyms], "needs_human_data": true/false}}""",
                     label="investigator: plan")
+    in_scope = _as_bool(plan.get("in_scope")) if isinstance(plan, dict) else None
+    scope_by = "model"
+    if in_scope is None:                                     # no model answer: light code check instead
+        in_scope, scope_by = code_on_topic(question, NAMES), "code"
+    if SCOPE_GUARD and not in_scope and not force and not ALLOW_OUT_OF_SCOPE:
+        why = str(plan.get("why") or "") if isinstance(plan, dict) else ""
+        entry = {"time": now(), "question": question, "model": CURRENT["model"], "refused": True,
+                 "steps": [f"scope guard ({scope_by}): refused before any search"], "added_papers": [], "answer": None,
+                 "missing": f"This question doesn't look like it is about {DRUG}'s evidence"
+                            + (f" ({why})" if why else "") + f". This tool only answers questions about {DRUG}. "
+                            "If it is relevant, ask again with force=True.", "cites": []}
+        STATE["asks"].append(entry)
+        log("Scope guard", "question refused", {"question": question, "by": scope_by, "why": why})
+        save_state()
+        print(f"Refused by the scope guard ({scope_by}): {why}")
+        if show:
+            show_answer(entry)
+        return entry
     keywords = [str(k) for k in (plan or {}).get("keywords", [])][:6] if isinstance(plan, dict) else []
     steps = [f"keywords: {', '.join(keywords) or '(none)'}"]
     labels = gather_context(question, keywords)
@@ -967,7 +1504,7 @@ Give search help. Return JSON: {{"keywords": [up to 6 words or short phrases, in
     return entry
 
 def answer_html(entry):
-    """The answer card as HTML (used in the notebook and in the Gradio app)."""
+    """The answer card as HTML (used in the notebook and in the Streamlit app)."""
     e = lambda s: _html.escape(str(s if s is not None else ""))
     refs, seen = [], {}
     for kind, key in entry["cites"]:
@@ -978,7 +1515,10 @@ def answer_html(entry):
             quote = f'<div style="color:#555;font-style:italic;margin-left:14px">“{e(STATE["ledger"][key]["quote"])}”</div>' if kind == "fact" else ""
             refs.append(f'<div style="font-size:12px;margin:4px 0">[{seen[rid]}] {e(citation(r))} '
                         f'<span style="color:#777">({reading_level(r)})</span>{quote}</div>')
-    body = (f'<div style="font-size:14px">{e(entry["answer"])} <b>{" ".join(f"[{n}]" for n in seen.values())}</b></div>'
+    if entry.get("refused"):                                   # v4.2: scope guard
+        body = f'<div style="font-size:14px;color:#c62828"><b>Out of scope.</b> {e(entry["missing"])}</div>'
+    else:
+        body = (f'<div style="font-size:14px">{e(entry["answer"])} <b>{" ".join(f"[{n}]" for n in seen.values())}</b></div>'
             if entry["answer"] else
             f'<div style="font-size:14px;color:#8a5a00"><b>Not answered yet.</b> {e(entry["missing"] or "The evidence found so far does not answer this; try a more specific question or raise max_new_papers.")}</div>')
     tq = [t for t in STATE["translation_queue"] if t.get("questions", "").startswith("ask: " + entry["question"][:60])]
