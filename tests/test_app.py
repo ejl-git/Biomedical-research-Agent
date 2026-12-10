@@ -1,0 +1,70 @@
+"""Clicks through the Streamlit app with Streamlit's test runner, using the offline mocks (no network, no model).
+Run: python tests/test_app.py"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("GOOGLE_API_KEY", "test-key")
+import test_offline as T                      # installs the network mocks
+import evidence_agent as EA
+from streamlit.testing.v1 import AppTest
+
+
+class FakeLLMFactory(T.FakeLLM):
+    def __init__(self, mode="dev", call_log=None, **kw):
+        super().__init__()
+        self.mode = mode
+        if call_log is not None:
+            self.calls = call_log
+
+
+EA.LLM = FakeLLMFactory
+APP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "streamlit_app.py")
+
+
+def click(at, label):
+    labels = [b.label for b in at.button]
+    assert label in labels, (label, labels)
+    at.button[labels.index(label)].click().run()
+
+
+def test_app_flow():
+    at = AppTest.from_file(APP, default_timeout=120)
+    at.run()
+    assert [b.label for b in at.button] == ["Run in Development mode", "Run in Final mode"]
+    assert "evidence_agent.pipeline" in sys.modules       # (imported by this test, not by the app's first page)
+    click(at, "Run in Development mode")
+    at.text_input[0].input("french fries")
+    click(at, "Continue")
+    assert any("Out of scope" in e.value for e in at.error), [e.value for e in at.error]
+    click(at, "Try another name")
+    at.text_input[0].input(T.DRUG)
+    click(at, "Continue")
+    assert any("Which names" in s.value for s in at.subheader)
+    click(at, "Continue")
+    assert any("Which languages" in s.value for s in at.subheader)
+    click(at, "Continue")
+    at.text_area[0].input("What adverse events have been reported?\nWho won the racing championship?")
+    click(at, "Check my questions")
+    assert any("racing" in e.value for e in at.error)
+    click(at, "Continue")
+    click(at, "Run the agents")
+    for _ in range(60):                                  # the run happens in a background thread
+        at.run()
+        if not at.exception and any(t.label == "Briefing" for t in at.tabs):
+            break
+        time.sleep(1)
+    assert not at.exception, at.exception
+    assert [t.label for t in at.tabs][:6] == ["Briefing", "Evidence", "Library", "Ask", "Run report", "Save"]
+    at.text_area[0].input("How do I cook french fries?")
+    at.button[[b.label for b in at.button].index("Ask")].click().run()
+    assert any("Out of scope" in m.value for m in at.markdown)
+    click(at, "Ask anyway (override the scope guard)")
+    assert not at.exception, at.exception
+
+
+if __name__ == "__main__":
+    test_app_flow()
+    print("app test passed")
