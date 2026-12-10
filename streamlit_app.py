@@ -612,7 +612,9 @@ def results(run):
         st.markdown("#### How the run went")
         st.dataframe(pd.DataFrame([{"Measure": SUMMARY_LABELS.get(k, k.replace("_", " ")), "Value": ", ".join(v) if isinstance(v, list) else str(v)}
                                    for k, v in summ.items()]), width="stretch", hide_index=True)
-        st.markdown("**Eras** (from the compound's own publication record): " + ", ".join(e[2] for e in run.meta.get("eras", [])))
+        st.markdown("**Eras** " + ("(decades from the compound's own publication record): " if run.meta.get("decade_counts")
+                                   else "(Europe PMC counts were unavailable, so plain decades were used): ")
+                    + ", ".join(e[2] for e in run.meta.get("eras", [])))
         cov = (S["coverage"] or [{}])[-1].get("table")
         if cov:
             st.markdown("**Coverage of the pool** (papers per era and language)")
@@ -632,6 +634,11 @@ def results(run):
             st.dataframe(pd.DataFrame([{"Year": S["records"][i].get("year"), "Title": S["records"][i].get("title", "")[:100],
                                         "Read from": e.get("text_from"), "Route": e.get("route") or "", "Note": e.get("note") or ""}
                                        for i, e in S["library"].items()]), width="stretch", hide_index=True)
+        unread = run.unread()
+        if unread:
+            st.markdown(f"**Not read:** {len(unread)} paper(s) marked worth reading were not read, and why")
+            st.dataframe(pd.DataFrame([{"Year": u["year"], "Title": (u["title"] or "")[:110], "Why": u["why"]}
+                                       for u in unread]), width="stretch", hide_index=True)
         netf = {k: v for k, v in (run.meta.get("network") or {}).items() if v}
         if netf:
             st.warning("Some requests failed after retries: " + "; ".join(f"{stage}: {v}" for stage, v in netf.items())

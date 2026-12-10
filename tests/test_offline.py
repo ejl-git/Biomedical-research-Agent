@@ -630,6 +630,82 @@ def test_eras_from_earliest_literature():
     assert [e[2] for e in eras] == ["up to 1969", "1970s", "1980s", "1990s", "2000s", "2010s", "2020 onwards"]
 
 
+def test_rerun_fixes():
+    """Second stress test: consistency across studies only, read-in-full wording, eras when counts fail, abstracts
+    from PubMed, and a Reader request that times out."""
+    # 1. a range inside one paper is not a disagreement; two papers are compared and named
+    assert T.spread([("A", "incidence from 0.65 to 1400 per million")])["ratio"] is None
+    sp = T.spread([("A", "0.65 to 1400 per million"), ("B", "30 per million")])
+    assert {sp["low_source"], sp["high_source"]} == {"A", "B"}
+    llm = FakeLLM()
+    qs = EA.check_questions(llm, DRUG, [DRUG], ["How often does rash occur in people?"])
+    run = Run(DRUG, [DRUG], ["eng"], qs, "dev", {"why": "t"}, out_dir=tempfile.mkdtemp(), llm=llm)
+    for i, au in ((1, "Doe J, Roe K"), (2, "Poe A"), (3, "Rev R")):
+        run.state["records"][f"P{i}"] = {"id": f"P{i}", "year": "2000", "title": "t", "language": "eng", "authors": au}
+    f = lambda p, text, sec=False, rf="abstract only": {
+        "paper": p, "question": "q1", "status": "verified", "species": "human", "secondary": sec, "n": 500,
+        "study_type": "observational study", "controlled": False, "read_from": rf, "issues": [], "fact": text}
+    review = f("P3", "Incidence ranged from 0.65 to 1400 per million across countries.", sec=True, rf="full text")
+    level, crit = run.confidence_detail([f("P1", "Rash in 2 per million users."), f("P2", "Rash in 3 per million users."), review], "q1")
+    c = {x["name"]: x for x in crit}
+    assert c["Consistency"]["status"] == "met"                              # the review's range is not compared
+    assert "1 more paper read in full, but only for second-hand facts" in c["Read in full"]["detail"]
+    level, crit = run.confidence_detail([f("P1", "Rash in 2 per million users."), f("P2", "Rash in 1 in 1,000 users.")], "q1")
+    c = {x["name"]: x for x in crit}["Consistency"]
+    assert c["status"] == "unmet" and "Doe 2000" in c["detail"] and "Poe 2000" in c["detail"]
+    # 3. eras: lost counts are asked again; with no counts at all, plain decades (never four wide eras)
+    old = net.get_json
+    seen = {}
+
+    def flaky(url, params=None, **k):
+        lo = int(re.search(r"PUB_YEAR:\[(\d+)", params["query"]).group(1))
+        seen[lo] = seen.get(lo, 0) + 1
+        return None if seen[lo] == 1 else {"hitCount": 50 if lo >= 1950 else 0}
+    try:
+        net.get_json = flaky
+        eras, counts = EA.literature_eras([DRUG], deadline_s=5)
+        assert counts and [e[2] for e in eras][:2] == ["up to 1959", "1960s"] and eras[-1][2] == "2020 onwards"
+        net.get_json = lambda *a, **k: None
+        eras, counts = EA.literature_eras([DRUG], deadline_s=5)
+        assert counts is None and [e[2] for e in eras][:3] == ["up to 1949", "1950s", "1960s"] and len(eras) == 9
+    finally:
+        net.get_json = old
+    # 4. abstracts from PubMed for papers whose record has none
+    from evidence_agent import sources as SRC
+    xml = (b"<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>111</PMID><Article><Abstract><AbstractText>"
+           b"Two patients developed rash after testamide; both recovered within a week of stopping.</AbstractText>"
+           b"</Abstract></Article></MedlineCitation></PubmedArticle></PubmedArticleSet>")
+    old_get = net.get
+    net.get = lambda url, *a, **k: type("R", (), {"content": xml})() if "eutils" in url else None
+    try:
+        assert SRC.pubmed_abstracts(["111", "222"]) == {"111": "Two patients developed rash after testamide; both "
+                                                               "recovered within a week of stopping."}
+    finally:
+        net.get = old_get
+    # 5. a Reader request that times out is retried once with a shorter extract; if it still fails it is listed
+    run = run_pipeline()
+    rid = next(i for i in run.to_read_list() if run.may_read(run.state["records"][i]) and run.source_text(run.state["records"][i]))
+    run.state["read"].remove(rid)
+    real, tries = run.llm.json, []
+
+    def once(prompt, label="", **kw):
+        if label.startswith("read") and run.state["records"][rid]["title"] in prompt:
+            tries.append(len(prompt))
+            if len(tries) == 1:
+                return None
+        return real(prompt, label=label, **kw)
+    run.llm.json = once
+    run.read([rid])
+    assert len(tries) == 2 and rid in run.state["read"] and rid not in run.state.get("read_failed", {})
+    run.state["read"].remove(rid)
+    run.llm.json = lambda prompt, label="", **kw: None if label.startswith("read") else real(prompt, label=label, **kw)
+    run.read([rid])
+    assert rid in run.state["read_failed"]
+    why = {u["id"]: u["why"] for u in run.unread()}
+    assert "model service didn't answer" in why[rid] and run.summary()["not_read"] >= 1
+    assert all(why.values())
+
+
 def test_estimate():
     langs = [{"code": "eng", "records": 900}, {"code": "deu", "records": 45}, {"code": "jpn", "records": 25}]
     full = EA.estimate(langs, ["eng", "deu"], 2, "final")

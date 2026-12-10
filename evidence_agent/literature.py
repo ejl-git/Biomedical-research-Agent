@@ -96,15 +96,23 @@ def literature_eras(names, window=None, max_eras=10, min_papers=10, deadline_s=6
     lo_year, hi_year = (int(window[0]), int(min(window[1], YEAR_NOW))) if window else (1800, YEAR_NOW)
     spans = [(1800, 1899)] + [(lo, min(lo + 9, YEAR_NOW)) for lo in range(1900, YEAR_NOW + 1, 10)]
     spans = [(max(a, lo_year), min(b, hi_year)) for a, b in spans if b >= lo_year and a <= hi_year]
-    counts = net.parallel(lambda sp: epmc_count(f"({q}) AND PUB_YEAR:[{sp[0]} TO {sp[1]}]"), spans, deadline_s=deadline_s,
-                          workers=4)
-    if sum(c is None for c in counts) > 2 or all(not c for c in counts):    # one or two lost counts don't matter
-        cuts = [[1800, 1969], [1970, 1994], [1995, 2019], [2020, 2100]]
-        eras = [[max(a, lo_year), min(b, hi_year) if b < 2100 else 2100] for a, b in cuts if b >= lo_year and a <= hi_year]
-        return [[a, b, era_label(a, b, k == 0, k == len(eras) - 1)] for k, (a, b) in enumerate(eras)], None
-    decades = [[lo, hi, n or 0] for (lo, hi), n in zip(spans, counts)]
-    while decades and decades[0][2] == 0:                 # start at the compound's first decade in print
+    count = lambda sp: epmc_count(f"({q}) AND PUB_YEAR:[{sp[0]} TO {sp[1]}]")
+    counts = net.parallel(count, spans, deadline_s=deadline_s, workers=4)
+    missing = [k for k, c in enumerate(counts) if c is None]
+    if missing:                                           # Europe PMC is often slow: ask again for the lost ones
+        again = net.parallel(count, [spans[k] for k in missing], deadline_s=deadline_s, workers=2)
+        for k, c in zip(missing, again):
+            counts[k] = c
+    if all(c is None for c in counts):
+        # no counts at all: decades anyway (from 1950, with everything earlier as one era), never a few wide eras
+        cuts = [[1800, 1949]] + [[lo, lo + 9] for lo in range(1950, 2020, 10)] + [[2020, 2100]]
+        eras = [[max(a, lo_year), b if b == 2100 else min(b, hi_year)] for a, b in cuts if b >= lo_year and a <= hi_year]
+        return [[a, b, era_label(a, b, k == 0 and not window, k == len(eras) - 1)] for k, (a, b) in enumerate(eras)], None
+    # a decade whose count is still missing is kept as its own era (it may hold papers)
+    decades = [[lo, hi, n] for (lo, hi), n in zip(spans, counts)]
+    while decades and not decades[0][2]:                  # start at the compound's first decade in print
         decades.pop(0)
+    decades = [[lo, hi, min_papers if n is None else n] for lo, hi, n in decades]
     total = sum(n for _, _, n in decades)
     if not total:
         return [[lo_year if window else 1800, 2100, "all years"]], []

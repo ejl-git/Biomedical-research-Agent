@@ -1,5 +1,6 @@
 """HTML for the answer cards and the briefing (used by the app and the notebook). Inline styles only."""
 import html as _html
+import re
 
 TD = 'style="padding:5px 8px;border-top:1px solid #e3e3e3;vertical-align:top;text-align:left"'
 TH = 'style="padding:5px 8px;text-align:left;font-size:11px;color:#555;border-bottom:1px solid #ccc"'
@@ -19,6 +20,13 @@ def citation(rec):
                                 f"ISSN: {rec['issn']}" if rec.get("issn") else ""] if x)
     return (f"{rec.get('authors') or 'Unknown authors'} {rec.get('title', '')} "
             f"{rec.get('journal_abbrev') or rec.get('journal') or ''}. {rec.get('year', '')}{vol}{iss}{pages}. {ids}").strip()
+
+
+def short_cite(rec):
+    """'Doe 1990': the first author's surname and the year, for naming a source in a sentence."""
+    first = re.split(r"[,;]", str(rec.get("authors") or ""))[0].strip()
+    surname = first.split()[0] if first else (str(rec.get("title") or "untitled")[:30] + "…")
+    return f"{surname} {rec.get('year') or ''}".strip()
 
 
 def reading_level(rec):

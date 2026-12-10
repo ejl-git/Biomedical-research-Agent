@@ -231,19 +231,31 @@ def rates(text):
     return out
 
 
-def spread(facts_text):
-    """Largest disagreement among comparable rates across texts: {"ratio", "low", "high", "kind", "kinds"} or None.
-    Rates are compared only with rates counted the same way (per person, per person-year, per person-day)."""
-    found = [r for t in facts_text for r in rates(t) if r[0] > 0]
-    if not found:
+def spread(items):
+    """Largest disagreement among comparable rates from DIFFERENT sources: {"ratio", "low", "high", "low_source",
+    "high_source", "kind", "kinds"} or None. items: (source, text) pairs, or plain texts (each its own source).
+    Each source gives one value per way of counting (the geometric middle of its rates, so a range stated inside one
+    paper never counts as a disagreement), and rates are compared only with rates counted the same way."""
+    per = {}
+    for k, it in enumerate(items):
+        src, t = it if isinstance(it, (tuple, list)) else (k, it)
+        for v, kind, words_ in rates(t):
+            if v > 0:
+                per.setdefault((kind, src), []).append((v, words_))
+    if not per:
         return None
-    kinds = sorted({k for _, k, _ in found})
+    kinds = sorted({k for k, _ in per})
     best = None
-    for k in kinds:
-        vals = [r for r in found if r[1] == k]
-        if len(vals) >= 2:
+    for kind in kinds:
+        vals = []
+        for (k, src), vs in per.items():
+            if k == kind:
+                mid = (min(v for v, _ in vs) * max(v for v, _ in vs)) ** 0.5
+                vals.append((mid, src, vs[0][1]))
+        if len({src for _, src, _ in vals}) >= 2:
             lo, hi = min(vals), max(vals)
             ratio = hi[0] / lo[0]
             if not best or ratio > best["ratio"]:
-                best = {"ratio": ratio, "low": lo[2], "high": hi[2], "kind": k}
+                best = {"ratio": ratio, "low": lo[2], "high": hi[2], "low_source": lo[1], "high_source": hi[1],
+                        "kind": kind}
     return dict(best or {"ratio": None}, kinds=kinds)

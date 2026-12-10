@@ -16,11 +16,11 @@ from . import net
 from .llm import LLM, now
 from .text import (words, overlap, numbers, to_num, dose_arithmetic_ok, is_second_hand, STUDY_TYPES,
                    CONTROLLED, time_window, spread)
-from .sources import (epmc_search, epmc_references, epmc_enrich, full_text, pdf_text, pdf_chunks, pick_passages,
+from .sources import (epmc_search, epmc_references, epmc_enrich, pubmed_abstracts, full_text, pdf_text, pdf_chunks, pick_passages,
                       names_query, YEAR_NOW)
 from .literature import literature_eras, lang_name, lang_key, lang_query
 from .scope import code_on_topic, GENERIC_KEYWORDS, short_terms, ALLOWED_SPECIES, scope_text, today
-from .render import citation, reading_level
+from .render import citation, reading_level, short_cite
 
 STAGES = ["scout", "triage", "library", "read", "check", "brief"]
 STAGE_LABELS = {"scout": "Scout: searching every era and language", "triage": "Triage agent: skimming titles and abstracts",
@@ -355,14 +355,24 @@ Return JSON: [{{"terms": "search words without the compound's names", "name": "o
         added = len(self.state["records"]) - before
         self.state["coverage"].append({"after": "gap filling", "table": self.coverage_table()})
         self.progress("Scout", f"Gap filling: {len(thin)} thin era/language cells, {len(extra)} agent searches, {added} papers added")
-        # Papers seen only in reference lists have no abstract: look them up (in parallel, within a time limit)
+        # Papers with no abstract in their record (reference-list papers, older papers): PubMed first (one request
+        # for up to 200), then Europe PMC one by one for the rest (in parallel, within a time limit)
         todo = sorted([r for r in self.state["records"].values() if not r.get("abstract") and not r.get("enrich_tried")
                        and any(n.lower() in r["title"].lower() for n in names)],
-                      key=lambda r: r.get("year") or "9999")[:s["enrich_max"]]
-        found = net.parallel(epmc_enrich, todo, deadline_s=120)
+                      key=lambda r: r.get("year") or "9999")
+        from_pubmed = pubmed_abstracts([r["pmid"] for r in todo if r.get("pmid")]) if todo else {}
+        for r in todo:
+            if from_pubmed.get(str(r.get("pmid"))):
+                r["abstract"], r["abstract_from"] = from_pubmed[str(r["pmid"])], "PubMed"
+        rest = [r for r in todo if not r.get("abstract")][:s["enrich_max"]]
+        net.parallel(epmc_enrich, rest, deadline_s=120)
         for r in todo:
             r["enrich_tried"] = True
-        self.progress("Scout", f"Abstracts found for {sum(bool(x) for x in found)} of {len(todo)} reference-list papers")
+        if todo:
+            n_found = sum(bool(r.get("abstract")) for r in todo)
+            self.progress("Scout", f"{plural(len(todo), 'paper')} had no abstract in the search results; abstracts found "
+                                   f"for {n_found} (PubMed, then Europe PMC). The rest have none on record (common for "
+                                   "older papers and letters): they are judged from the title until a copy is obtained")
         self.meta.setdefault("network", {})["scout"] = net.failure_summary(net_mark)
         if self.meta["network"]["scout"]:
             self.progress("Scout", f"Some searches failed after retries: {self.meta['network']['scout']} "
@@ -711,13 +721,13 @@ priority high = likely contains data answering a question.""", label="triage bat
         self.save()
 
     # ---------- 4. Reader ----------
-    def reader_prompt(self, rec, qlist, keys):
+    def reader_prompt(self, rec, qlist, keys, chars=None):
         return f"""Read this paper and record ONLY facts that answer these questions about {self.drug}:
 {qlist}
 Use only the text below; no outside knowledge. If it answers none of them, return []. Never record what the
 paper does NOT report: leave it out.
 PAPER: {rec['title']} ({rec['year']})
-{self.source_text(rec)[:self.settings['passage_chars']]}
+{self.source_text(rec)[:chars or self.settings['passage_chars']]}
 Return a JSON list (max 5 facts):
 [{{"question": one of {keys}, "fact": "one sentence", "study_type": one of {STUDY_TYPES},
   "species": "human|animal|in vitro", "population": "...", "n": number of people, animals or samples studied, or null,
@@ -773,20 +783,54 @@ Return a JSON list (max 5 facts):
         qlist = self.qlist()
         keys = list(self.questions)
 
-        def one(rid):
+        def one(rid, chars=None, seconds=240):
             rec = self.state["records"][rid]
-            return self.llm.json(self.reader_prompt(rec, qlist, keys), label=f"read {rec['year']}", agent="Reader",
-                                 max_seconds=240)
+            return self.llm.json(self.reader_prompt(rec, qlist, keys, chars), label=f"read {rec['year']}",
+                                 agent="Reader", max_seconds=seconds)
 
         results = net.parallel(one, queue, deadline_s=60 + 240 * max(1, len(queue)) / s["model_workers"],
                                workers=s["model_workers"])
+        failed = [rid for rid, got in zip(queue, results) if got is None]
+        if failed:
+            # The model service timed out or was busy (each request already tried both models with back-off).
+            # Second pass: one at a time, with a shorter extract, so a slow request is less likely to time out.
+            self.progress("Reader", f"{plural(len(failed), 'paper')} got no answer from the model service; trying "
+                                    "again one at a time with a shorter extract")
+            again = net.parallel(lambda rid: one(rid, s["passage_chars"] // 2, 300), failed,
+                                 deadline_s=60 + 300 * len(failed), workers=1)
+            retried = dict(zip(failed, again))
+            results = [retried.get(rid, got) if got is None else got for rid, got in zip(queue, results)]
+        fails = self.state.setdefault("read_failed", {})
         total = 0
         for rid, got in zip(queue, results):
-            if got is None:
-                continue                                      # no answer: left unread, so a re-run retries it
+            if got is None:                                   # left unread, so a re-run retries it; listed in the report
+                fails[rid] = {"time": now(), "reason": "the model service didn't answer (tried twice, both models)"}
+                continue
+            fails.pop(rid, None)
             total += len(self.facts_from(self.state["records"][rid], got))
             self.state["read"].append(rid)
-        self.progress("Reader", f"{total} facts recorded from {sum(r is not None for r in results)} papers")
+        n_ok = sum(r is not None for r in results)
+        self.progress("Reader", f"{total} facts recorded from {plural(n_ok, 'paper')}"
+                      + (f"; {plural(len(queue) - n_ok, 'paper')} still unread (see the Run report)" if n_ok < len(queue) else ""))
+
+    def unread(self):
+        """Every paper triage marked worth reading that the Reader has not read, with the reason: no text to read
+        (title only), waiting for an expert translation, or the model service failed. For the Run report."""
+        S, out = self.state, []
+        for rid in self.to_read_list():
+            if rid in S["read"]:
+                continue
+            rec = S["records"][rid]
+            if rid in S.get("read_failed", {}):
+                why = S["read_failed"][rid]["reason"] + "; running the stages again retries it"
+            elif not self.may_read(rec):
+                why = f"{lang_name(rec.get('language'))}: waiting for an expert translation"
+            elif not self.source_text(rec):
+                why = "title only: no abstract on record and no free full text (see How to get it)"
+            else:
+                why = "not read yet (the run was capped or stopped)"
+            out.append({"id": rid, "year": rec.get("year"), "title": rec.get("title"), "why": why})
+        return out
 
     # ---------- 5. Sceptic ----------
     def code_check(self, fact):
@@ -924,14 +968,17 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
                 ", ".join(f"{sp} {sizes[sp]}" for sp in sorted({f.get('species') or 'human' for f in known})) + ")")
         conflicts = [f for f in inscope if any(str(i[1]).startswith("conflicts_with") for i in f["issues"])]
         hetero = [f for f in inscope if any(str(i[1]).startswith("heterogeneous") for i in f["issues"])]
-        sp = spread([f"{f.get('fact') or ''} {f.get('dose') or ''}" for f in good])
+        # rates compared across independent first-hand studies only: one value per paper, never a range inside one
+        # fact, and never a review's restatement of other studies
+        sp = spread([(f["paper"], f"{f.get('fact') or ''} {f.get('dose') or ''}") for f in first])
         wide = sp and sp.get("ratio") and sp["ratio"] >= self.settings["consistency_ratio"]
         notes = []
         if conflicts:
             notes.append(f"{len(conflicts)} conflicting fact(s)")
         if wide:
-            notes.append(f"comparable rates differ about {sp['ratio']:,.0f}-fold ({sp['kind']}: "
-                         f"'{sp['low'][:40]}' vs '{sp['high'][:40]}')")
+            src = lambda rid: short_cite(self.state["records"].get(rid, {}))
+            notes.append(f"comparable rates differ about {sp['ratio']:,.0f}-fold between studies ({sp['kind']}): "
+                         f"{src(sp['low_source'])} '{sp['low'][:50]}' vs {src(sp['high_source'])} '{sp['high'][:50]}'")
         if sp and len(sp["kinds"]) > 1:
             notes.append("rates counted in different ways (" + ", ".join(sp["kinds"]) + "), not directly comparable")
         if hetero:
@@ -944,8 +991,12 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
         add("Directness", "unmet" if good and len(second) * 2 > len(good) else ("met" if first else "unknown"),
             f"{len(second)} of {len(good)} verified fact(s) second-hand" if good else "no verified facts")
         full = [f for f in first if f["read_from"] not in ("abstract only", "title only")]
+        full_any = {f["paper"] for f in good if f["read_from"] not in ("abstract only", "title only")}
+        extra = len(full_any - {f["paper"] for f in full})
         add("Read in full", "met" if full else ("unmet" if first else "unknown"),
-            f"{len({f['paper'] for f in full})} of {len(papers)} paper(s) read beyond the abstract")
+            f"{len({f['paper'] for f in full})} of {len(papers)} first-hand stud{'y' if len(papers) == 1 else 'ies'} "
+            "read beyond the abstract" + (f" ({plural(extra, 'more paper')} read in full, but only for second-hand "
+                                          "facts: reviews or a case report's background)" if extra else ""))
         if not first:
             return "low", crit
         solid = {f["paper"] for f in first if self.evidence_level(f) >= 3}       # studies, not case reports
@@ -1253,7 +1304,8 @@ Return JSON: {{"in_scope": true, "why": "max 15 words", "keywords": [up to 6 wor
                 **{s: sum(f["status"] == s for f in S["ledger"].values()) for s in ("verified", "challenged", "rejected")},
                 "out_of_scope": sum(f["status"] == "out of scope" for f in S["ledger"].values()),
                 "library_requests": len(S["outbox"]), "requested": sum(o["status"].startswith("REQUESTED") for o in S["outbox"]),
-                "translation_queue": len(S["translation_queue"]), "model_calls": len(S["calls"]),
+                "translation_queue": len(S["translation_queue"]), "not_read": len(self.unread()),
+                "model_calls": len(S["calls"]),
                 "models_used": sorted({c["model"] for c in S["calls"] if c["ok"]}),
                 "minutes": round(sum((S["meta"].get("stage_seconds") or {}).values()) / 60, 1),
                 "fake_quote_overlap": (S["meta"].get("fake_quote_test") or {}).get("best_overlap")}

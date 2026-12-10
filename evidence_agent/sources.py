@@ -114,6 +114,30 @@ def epmc_enrich(rec):
     return bool(rec.get("abstract"))
 
 
+def pubmed_abstracts(pmids, timeout=30):
+    """Abstracts straight from PubMed (NCBI E-utilities, free, no key), up to 200 PMIDs in one request: a second
+    source for papers whose Europe PMC record has none. {pmid: abstract}; {} if PubMed doesn't answer."""
+    pmids = [str(p) for p in pmids if str(p or "").isdigit()][:200]
+    if not pmids:
+        return {}
+    r = net.get("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+                {"db": "pubmed", "id": ",".join(pmids), "rettype": "abstract", "retmode": "xml"}, timeout=timeout)
+    if r is None:
+        return {}
+    try:
+        root = ET.fromstring(r.content)
+    except ET.ParseError:
+        return {}
+    out = {}
+    for art in root.iter("PubmedArticle"):
+        pmid = art.findtext(".//MedlineCitation/PMID")
+        parts = [clean("".join(a.itertext())) for a in art.iter("AbstractText")]
+        text = " ".join(p for p in parts if p)
+        if pmid and len(text) > 40:
+            out[pmid] = text
+    return out
+
+
 def _xml_paragraphs(raw):
     """Paragraphs of a JATS article. Tolerates a DOCTYPE and named entities (&nbsp; etc.) that ElementTree can't
     resolve; falls back to a plain <p> scan if the XML still won't parse."""
