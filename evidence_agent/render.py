@@ -40,6 +40,21 @@ def mgday(f):
     return f"{lo:g}" if lo == hi else f"{lo:g}–{hi:g}"
 
 
+MARK = {"met": ("✓", "#2e7d32"), "unmet": ("✗", "#c62828"), "unknown": ("?", "#8a5a00"), "n/a": ("–", "#777")}
+
+
+def criteria_html(criteria):
+    """The confidence criteria as a small met / unmet checklist, so the reader sees why."""
+    if not criteria:
+        return ""
+    items = "".join(f'<span style="display:inline-block;margin:0 12px 2px 0;white-space:nowrap" title="{e(c["detail"])}">'
+                    f'<b style="color:{MARK[c["status"]][1]}">{MARK[c["status"]][0]}</b> {e(c["name"])}: '
+                    f'<span style="color:#555">{e(c["detail"])}</span></span>' for c in criteria)
+    return (f'<div style="font-size:11px;margin:2px 0 6px;line-height:1.6">{items}<br><span style="color:#777">Confidence '
+            "starts high with a controlled study, moderate with two or more independent studies, otherwise low; each "
+            "✗ for size, consistency, directness or full text lowers it one level. ? is unknown and doesn't count against it.</span></div>")
+
+
 def briefing_html(state):
     """The briefing: per question a cited answer, confidence, the evidence table, what's missing and what changed."""
     B = state.get("briefing")
@@ -94,6 +109,7 @@ def briefing_html(state):
             f'<span style="display:inline-block;margin-left:6px;padding:1px 8px;border-radius:9px;font-size:11px;color:{fg};'
             f'background:{bg}">{a["confidence"]} confidence</span></div>'
             + (f'<div style="font-size:11.5px;color:#555;margin:2px 0 6px">Scope you confirmed: {e(a["scope"])}</div>' if a.get("scope") else "")
+            + criteria_html(a.get("criteria"))
             + f'<div>{e(a["answer"])}</div><ul style="margin:6px 0 4px 18px;padding:0">{pts}</ul>{extra}'
             + (f'<div style="font-size:12px;color:#555"><i>{e(a["caveat"])}</i></div>' if a.get("caveat") else "")
             + (f'<div style="font-size:12px;color:#8a5a00;margin-top:4px"><b>Still missing:</b> {e("; ".join(gaps))}</div>' if gaps else "")

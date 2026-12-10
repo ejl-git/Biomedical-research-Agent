@@ -28,7 +28,7 @@ STAGE_LABELS = {"scout": "Scout: searching every era and language", "triage": "T
                 "check": "Sceptic: checking every fact", "brief": "Briefing: writing the cited answers"}
 # triage_cap / read_cap: None means every paper (the default). A client can set a cap to limit time and cost.
 DEFAULTS = {"triage_cap": None, "triage_batch": 10, "min_foreign": 8, "read_cap": None, "page_size": 25,
-            "passage_chars": 3500, "overlap_threshold": 0.70, "min_n_for_high": 20, "enrich_max": 30,
+            "passage_chars": 3500, "overlap_threshold": 0.70, "min_n": {"human": 20, "animal": 10, "in vitro": None}, "enrich_max": 30,
             "model_workers": 2, "contact_email": "", "max_language_queries": 12, "sceptic_batch": 40,
             "brief_max_facts": 60, "page_size_names": 100, "resolver_url": "", "spend_limit_per_paper": 0.0}
 # Status of a paper with no free copy: NEEDED -> REQUESTED (the client marks it, saying how) -> RECEIVED (PDF uploaded)
@@ -38,6 +38,10 @@ SECONDS_PER_CALL = {"dev": 4, "final": 20}       # rough, for the estimate shown
 HUMAN_WORDS = ["patients", "patient", "volunteers", "subjects", "women", "men", "clinical", "children", "healthy"]
 ISSUES = {"duplicate_of": "major", "conflicts_with": "major", "animal_not_human": "major", "per_kg_vs_total": "major",
           "not_about_drug": "major", "overstated": "major", "single_small_study": "minor", "dose_unclear": "minor"}
+
+
+def plural(n, one, many=None):
+    return f"{n} {one if n == 1 else (many or one + 's')}"
 
 
 def run_name(drug):
@@ -820,29 +824,65 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
             return 2
         return 4 if f.get("controlled") or f["study_type"] in CONTROLLED else 3
 
+    LEVELS = ["low", "moderate", "high"]
+
+    def confidence_detail(self, facts, key=None):
+        """Confidence from stated criteria, GRADE-style, for whatever population the client confirmed (people,
+        animals, lab studies). Only verified facts about studies inside that scope count. Returns
+        (level, criteria): each criterion is {"name", "status": met|unmet|unknown|n/a, "detail"}.
+        Starting point: 'high' with a controlled study, 'moderate' with two or more independent studies (not case
+        reports), else 'low'.
+        Then one level down for each criterion that is unmet: sample size, consistency, directness, full text.
+        'Unknown' (e.g. a size the abstract doesn't report) is shown but never counts against the evidence."""
+        allowed = self.allowed_species(key) if key in self.questions else ALLOWED_SPECIES["any"]
+        inscope = [f for f in facts if f["status"] in ("verified", "challenged")
+                   and (f.get("species") or "human") in allowed]
+        good = [f for f in inscope if f["status"] == "verified"]
+        first = [f for f in good if not f.get("secondary")]
+        papers = {f["paper"] for f in first}
+        crit = []
+
+        def add(name, status, detail):
+            crit.append({"name": name, "status": status, "detail": detail})
+
+        controlled = [f for f in first if self.evidence_level(f) == 4]
+        add("Study design", "met" if controlled else "unmet",
+            plural(len({f['paper'] for f in controlled}), "controlled study", "controlled studies") if controlled else
+            ("best evidence: " + (["", "reviews or second-hand", "case reports", "uncontrolled studies"][max(self.evidence_level(f) for f in good)]
+                                   if good else "none verified")))
+        add("Independent studies", "met" if len(papers) >= 2 else "unmet", plural(len(papers), "paper") + " with first-hand, verified results")
+        # Sample size: population-appropriate thresholds; a size the paper doesn't report is unknown, not a failure
+        sizes = self.settings["min_n"]
+        judged = [f for f in (controlled or first) if sizes.get(f.get("species") or "human")]
+        known = [f for f in judged if f.get("n")]
+        if not judged:
+            add("Sample size", "n/a", "no size threshold for lab studies")
+        elif not known:
+            add("Sample size", "unknown", "not reported in what was read")
+        else:
+            ok = [f for f in known if f["n"] >= sizes[f.get("species") or "human"]]
+            add("Sample size", "met" if ok else "unmet",
+                f"largest: n={max(f['n'] for f in known)} (threshold " +
+                ", ".join(f"{sp} {sizes[sp]}" for sp in sorted({f.get('species') or 'human' for f in known})) + ")")
+        conflicts = [f for f in inscope if any(str(i[1]).startswith("conflicts_with") for i in f["issues"])]
+        add("Consistency", "unknown" if len(papers) < 2 else ("unmet" if conflicts else "met"),
+            "only one study" if len(papers) < 2 else (f"{len(conflicts)} conflicting fact(s)" if conflicts else "no conflicts found"))
+        second = [f for f in good if f.get("secondary")]
+        add("Directness", "unmet" if good and len(second) * 2 > len(good) else ("met" if first else "unknown"),
+            f"{len(second)} of {len(good)} verified fact(s) second-hand" if good else "no verified facts")
+        full = [f for f in first if f["read_from"] not in ("abstract only", "title only")]
+        add("Read in full", "met" if full else ("unmet" if first else "unknown"),
+            f"{len({f['paper'] for f in full})} of {len(papers)} paper(s) read beyond the abstract")
+        if not first:
+            return "low", crit
+        solid = {f["paper"] for f in first if self.evidence_level(f) >= 3}       # studies, not case reports
+        level = 2 if controlled else 1 if len(solid) >= 2 else 0
+        level -= sum(c["status"] == "unmet" for c in crit if c["name"] in ("Sample size", "Consistency", "Directness", "Read in full"))
+        return self.LEVELS[max(0, level)], crit
+
     def confidence(self, model_conf, facts, key=None):
-        """Confidence from rules in code, applied to whatever population the client confirmed for the question
-        (people, animals, both or any). Only verified, first-hand facts inside that scope count.
-        - 'high' needs a controlled study (level 4) read beyond the abstract with at least min_n_for_high
-          participants (people, animals or samples, whichever the study used);
-        - no such study: at most 'moderate';
-        - evidence from a single paper, or only case reports and reviews (level 2 or below), or only studies
-          below the size threshold: 'low'."""
-        conf = model_conf if model_conf in ("high", "moderate", "low") else "low"
-        allowed = self.allowed_species(key) if key in self.questions else {"human", "animal"}
-        good = [f for f in facts if f["status"] == "verified" and not f.get("secondary")
-                and (f.get("species") or "human") in allowed]
-        if not good:
-            return "low"
-        n_min = self.settings["min_n_for_high"]
-        strong = [f for f in good if self.evidence_level(f) == 4 and f["read_from"] != "abstract only" and (f.get("n") or 0) >= n_min]
-        if conf == "high" and not strong:
-            conf = "moderate"
-        if conf != "low" and not strong and (len({f["paper"] for f in good}) < 2
-                                             or max(self.evidence_level(f) for f in good) <= 2
-                                             or all((f.get("n") or 0) < n_min for f in good)):
-            conf = "low"
-        return conf
+        """The level only (see confidence_detail). The model's own opinion is kept for the record, not used."""
+        return self.confidence_detail(facts, key)[0]
 
     def gaps(self, key):
         S = self.state
@@ -924,8 +964,9 @@ Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1"
             cited = " ".join(facts[p["fact"]]["fact"] + " " + (facts[p["fact"]].get("quote") or "") for p in pts)
             if pts and not numbers(answer) <= numbers(cited + " " + " ".join(f["fact"] for f in facts.values())):
                 answer += " (Some numbers in this answer could not be matched to the cited facts: check the table.)"
+            conf, crit = self.confidence_detail(all_facts, key)
             return key, {"question": q["text"], "answer": answer, "points": pts, "caveat": str(got.get("caveat") or ""),
-                         "confidence": self.confidence(got.get("confidence"), all_facts, key),
+                         "confidence": conf, "criteria": crit, "model_confidence": got.get("confidence"),
                          "scope": scope_text(q),
                          "fact_ids": list(facts), "gaps": self.gaps(key)}
 

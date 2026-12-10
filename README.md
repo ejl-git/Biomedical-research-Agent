@@ -21,9 +21,11 @@ compound's own registry entries and literature.
 The **Planner** runs first and owns everything that shapes a run: the scope guard, the names (three-layer cleanup),
 the languages and each question's scope (population, years, study types, what counts as the answer, assumptions,
 ambiguities), which the client confirms. The Scout, Triage agent, Librarian, Reader, Sceptic, Briefing and
-Investigator then work within that confirmed scope. Confidence follows one general evidence hierarchy for whatever
-population is in scope: controlled study > uncontrolled study > case report or series > review or second-hand, with
-"high" needing a controlled study of at least 20 participants (people, animals or samples) read beyond the abstract.
+Investigator then work within that confirmed scope. Confidence is set by stated criteria, GRADE-style, for
+whatever population is in scope, and the briefing shows them as a met / unmet checklist under each answer: it starts
+high with a controlled study, moderate with two or more independent studies, otherwise low, and drops one level for
+each unmet criterion among sample size (people 20, animals 10; "not reported" counts as unknown, not a failure),
+consistency, directness (first-hand) and reading beyond the abstract.
 
 ## What the client sees
 0. **Model mode.** Development (Gemini Flash-Lite) or Final (Gemma 4). Nothing else loads until a mode is chosen.

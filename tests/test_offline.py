@@ -332,16 +332,32 @@ def test_confidence_hierarchy():
     EA.Planner.confirm(qs[0], population="animal")
     run = Run(DRUG, [DRUG], ["eng"], qs, "dev", {"why": "t"}, out_dir=tempfile.mkdtemp(), llm=llm)
     S = run.state
-    for i in (1, 2):
+    for i in (1, 2, 3):
         S["records"][f"P{i}"] = {"id": f"P{i}", "year": "2000", "title": "t", "language": "eng"}
     fact = lambda p, **kw: dict({"paper": p, "question": "q1", "status": "verified", "species": "animal", "secondary": False,
-                                 "study_type": "animal study", "controlled": True, "read_from": "full text", "n": 40}, **kw)
-    assert run.confidence("high", [fact("P1")], "q1") == "high"                         # controlled, n>=20, animals in scope
-    assert run.confidence("high", [fact("P1", controlled=False), fact("P2", controlled=False)], "q1") == "moderate"
-    assert run.confidence("high", [fact("P1", controlled=False)], "q1") == "low"        # one paper, no controlled study
-    assert run.confidence("high", [fact("P1", species="human")], "q1") == "low"         # people are out of this scope
-    assert run.confidence("high", [fact("P1", study_type="case report or series", controlled=False),
-                                   fact("P2", study_type="case report or series", controlled=False)], "q1") == "low"
+                                 "study_type": "animal study", "controlled": True, "read_from": "full text", "n": 40,
+                                 "issues": []}, **kw)
+    conf = lambda fs: run.confidence_detail(fs, "q1")
+    level, crit = conf([fact("P1")])
+    assert level == "high" and {c["name"]: c["status"] for c in crit}["Consistency"] == "unknown"   # one study: unknown
+    assert conf([fact("P1", n=12)])[0] == "high"                       # 12 animals meets the animal threshold (10)
+    assert conf([fact("P1", n=5)])[0] == "moderate"                    # too small: one level down
+    assert conf([fact("P1", n=None)])[0] == "high"                     # size not reported: unknown, not a failure
+    assert conf([fact("P1", read_from="abstract only")])[0] == "moderate"
+    assert conf([fact("P1", controlled=False), fact("P2", controlled=False)])[0] == "moderate"
+    assert conf([fact("P1", controlled=False)])[0] == "low"            # one uncontrolled study
+    assert conf([fact("P1", species="human")])[0] == "low"             # people are outside this question's scope
+    assert conf([fact("P1", study_type="case report or series", controlled=False),
+                 fact("P2", study_type="case report or series", controlled=False)])[0] == "low"
+    clash = fact("P2", issues=[("sceptic", "conflicts_with:P1#1: different", "major")])
+    assert {c["name"]: c["status"] for c in conf([fact("P1"), fact("P3"), dict(clash, status="challenged")])[1]}["Consistency"] == "unmet"
+    EA.Planner.confirm(run.meta["questions"][0], species=["human"])
+    assert conf([fact("P1", species="human", n=12)])[0] == "moderate"  # 12 people is below the human threshold (20)
+    html = EA.briefing_html({"meta": {"drug": DRUG}, "records": S["records"], "ledger": {}, "history": [],
+                             "briefing": {"time": "t", "model": "m", "answers": {"q1": {
+                                 "question": "q", "answer": "a", "points": [], "confidence": "high", "fact_ids": [],
+                                 "criteria": conf([fact("P1", species="human")])[1]}}}})
+    assert "Study design" in html and "✓" in html
 
 
 def test_full_text_parsing_and_routes():
