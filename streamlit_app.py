@@ -195,8 +195,9 @@ def step_names():
     st.subheader("Which names should the agents search for?")
     n_junk = len(name_rows("junk"))
     st.caption(f"{len(rows)} names from PubChem and ChEMBL, after code removed registry codes, catalogue numbers and "
-               f"duplicate spellings, and the model sorted the rest. Generic, trade and other-language names are "
-               f"pre-ticked. {n_junk} entries that aren't usable names are set aside below; you can restore any of them.")
+               f"duplicate spellings, and the model sorted the rest. Only the core names (official generic names "
+               f"first, then the main trade names, at most 15) are pre-ticked; searches use at most "
+               f"{EA.MAX_SEARCH_NAMES} names. {n_junk} entries that aren't usable names are set aside below; you can restore any of them.")
     c1, c2, _ = st.columns([1, 1, 4])
     if c1.button("Tick all", key="names_all"):
         for n in rows:
@@ -242,9 +243,14 @@ def step_names():
     chosen = [rows[i]["name"] for i in sorted(ticks) if ticks[i]]
     if ss["compound"].lower() not in [c.lower() for c in chosen]:
         chosen = [ss["compound"]] + chosen
+    too_many = len(chosen) > EA.MAX_SEARCH_NAMES
     st.caption(f"{len(chosen)} names chosen ({ss['compound']} itself is always searched).")
+    if too_many:
+        st.error(f"**Too many names: {len(chosen)} ticked, and the searches can use at most {EA.MAX_SEARCH_NAMES}.** "
+                 "Very long name lists make Europe PMC searches time out. Untick some (other-language spellings and "
+                 "rare trade names add little), or use Untick all and tick the ones you need.")
     c1, c2 = st.columns([3, 1])
-    if c1.button("Continue", type="primary", width="stretch"):
+    if c1.button("Continue", type="primary", width="stretch", disabled=too_many):
         for i, v in ticks.items():
             rows[i]["tick"] = v
         ss["names"] = chosen
@@ -268,20 +274,34 @@ def step_languages():
                "want. Non-English papers are searched and skimmed (title and abstract), but only count as evidence once an expert translation "
                "arrives (the translation rule).")
     if not ss["langs"]:
-        st.warning("Europe PMC didn't answer, so no languages could be detected. English is offered.")
-        ss["langs"] = [{"code": "eng", "name": "English", "records": None}]
-        ss["lang_ticks"] = {"eng": False}
+        st.error("**Couldn't detect the languages.** Europe PMC didn't answer in time (it is sometimes slow). "
+                 "Retry, or go on with English only and add languages later by starting again.")
+        c1, c2, c3 = st.columns([1, 1, 2])
+        if c1.button("Retry", type="primary", width="stretch", key="langs_retry"):
+            reset("langs", "lang_ticks", "langs_ver"); st.rerun()
+        if c2.button("English only", width="stretch", key="langs_eng"):
+            ss["langs"] = [{"code": "eng", "name": "English", "records": 0, "sample_only": True, "unknown": True}]
+            ss["lang_ticks"] = {"eng": True}; ss["langs_ver"] += 1; st.rerun()
+        if c3.button("Back", width="stretch", key="langs_back_fail"):
+            reset("names", "langs", "lang_ticks", "langs_ver"); st.rerun()
+        return
+    if any(l.get("sample_only") for l in ss["langs"]):
+        st.caption("A count marked 'in sample' couldn't be fetched exactly: it is the number of that language's "
+                   "papers seen in a sample of the literature." if not ss["langs"][0].get("unknown") else
+                   "Languages weren't detected, so only English is offered.")
     c1, c2, _ = st.columns([1, 1, 4])
     if c1.button("Tick all", key="langs_all"):
         ss["lang_ticks"] = {c: True for c in ss["lang_ticks"]}; ss["langs_ver"] += 1; st.rerun()
     if c2.button("Untick all", key="langs_none"):
         ss["lang_ticks"] = {c: False for c in ss["lang_ticks"]}; ss["langs_ver"] += 1; st.rerun()
     edited = st.data_editor(pd.DataFrame([{"Cover": ss["lang_ticks"].get(l["code"], False), "Language": l["name"],
-                                           "Papers in Europe PMC": l["records"], "Code": l["code"]} for l in ss["langs"]]),
+                                           "Papers in Europe PMC": ("not counted" if l.get("unknown") else
+                                                                    f"{l['records']:,}" + (" (in sample)" if l.get("sample_only") else "")),
+                                           "Code": l["code"]} for l in ss["langs"]]),
                             hide_index=True, width="stretch", key=f"ed_langs_{ss['langs_ver']}",
                             column_config={"Cover": st.column_config.CheckboxColumn(),
                                            "Language": st.column_config.TextColumn(disabled=True),
-                                           "Papers in Europe PMC": st.column_config.NumberColumn(disabled=True),
+                                           "Papers in Europe PMC": st.column_config.TextColumn(disabled=True),
                                            "Code": st.column_config.TextColumn(disabled=True)})
     chosen = [r["Code"] for _, r in edited.iterrows() if r["Cover"]]
     if not chosen:

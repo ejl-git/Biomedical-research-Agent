@@ -706,6 +706,43 @@ def test_rerun_fixes():
     assert all(why.values())
 
 
+def test_many_names():
+    """A common medicine: hundreds of registry names. Queries stay short, few names are pre-ticked, and a failed
+    language detection is reported, never shown as English with no count."""
+    from evidence_agent.sources import names_query, search_names
+    many = [DRUG] + [f"Testamide brand {i}" for i in range(400)]
+    assert len(search_names(many)) == EA.MAX_SEARCH_NAMES and len(names_query(many)) < 1600
+    assert search_names(['Testamide', 'TESTAMIDE', 'Gallo"fix']) == ["Testamide", "Gallo fix"]
+    entries = [{"name": DRUG, "kind": "typed", "tick": True}] + [
+        {"name": f"Testabrand{chr(65 + i % 26)}{chr(65 + i // 26)}", "kind": "TRADE_NAME" if i < 5 else None, "tick": True}
+        for i in range(300)]
+
+    class AllTrade(FakeLLM):
+        def json(self, prompt, label="", **kw):
+            return {"trade": [n for n, _ in re.findall(r"(N\d+) \| (.*)", prompt)]}
+    rows = EA.classify_names(AllTrade(), DRUG, entries)
+    ticked = [e for e in rows if e["tick"]]
+    assert len(ticked) <= 16 and ticked[0]["name"] == DRUG
+    assert sum(e.get("kind") == "TRADE_NAME" for e in ticked) == 5             # ChEMBL trade names come first
+    old = net.get_json
+    try:
+        net.get_json = lambda *a, **k: None                                     # Europe PMC down
+        assert EA.detect_languages([DRUG]) == []
+
+
+        def flaky(url, params=None, **k):                                       # exact German count lost twice
+            if "LANG:ger" in params["query"] or "LANG:deu" in params["query"]:
+                return None
+            return fake_get_json(url, params, **k)
+        net.get_json = flaky
+        langs = EA.detect_languages([DRUG])
+        ger = next(l for l in langs if l["name"] == "German")
+        assert ger["sample_only"] and ger["records"] > 0 and all(l["records"] is not None for l in langs)
+
+    finally:
+        net.get_json = old
+
+
 def test_estimate():
     langs = [{"code": "eng", "records": 900}, {"code": "deu", "records": 45}, {"code": "jpn", "records": 25}]
     full = EA.estimate(langs, ["eng", "deu"], 2, "final")

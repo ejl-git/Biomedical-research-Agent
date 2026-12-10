@@ -17,8 +17,26 @@ CHEMBL = "https://www.ebi.ac.uk/chembl/api/data"
 YEAR_NOW = datetime.date.today().year
 
 
+MAX_SEARCH_NAMES = 30          # more names than this make Europe PMC queries too long and slow (or rejected)
+
+
+def search_names(names, limit=MAX_SEARCH_NAMES, max_chars=1500):
+    """The names a query actually uses: duplicates (any case) and very long names dropped, at most `limit` names and
+    about max_chars characters, in the order given (the client's first choices first)."""
+    out, seen, size = [], set(), 0
+    for n in names:
+        n = " ".join(str(n).replace('"', " ").split())
+        if not n or len(n) > 80 or n.lower() in seen:
+            continue
+        if len(out) >= limit or size + len(n) + 6 > max_chars:
+            break
+        out.append(n); seen.add(n.lower()); size += len(n) + 6
+    return out
+
+
 def names_query(names):
-    return " OR ".join(f'"{n}"' for n in names)
+    """An OR-list of the names, quoted. Never longer than search_names allows, whatever the client ticked."""
+    return " OR ".join(f'"{n}"' for n in search_names(names))
 
 
 # ---------- Europe PMC ----------

@@ -136,7 +136,9 @@ def gather_names(drug, deadline_s=20):
 CLASSES = {"generic": "Generic and common names", "trade": "Trade names", "foreign": "Other languages and scripts",
            "chemical": "Chemical names", "abbreviation": "Abbreviations", "code": "Research codes",
            "related": "Related substances (salts, esters, derivatives)", "junk": "Excluded: not a usable name"}
-TICK_BY_DEFAULT = {"typed", "generic", "trade", "foreign"}
+TICK_BY_DEFAULT = {"typed", "generic", "trade"}
+MAX_DEFAULT_TICKS = 15        # a common medicine has hundreds of registry names: only the core ones are pre-ticked
+_OFFICIAL = {"INN", "USAN", "BAN", "JAN", "DCF", "USP"}
 _CHEMBL_CLASS = {"INN": "generic", "USAN": "generic", "BAN": "generic", "JAN": "generic", "DCF": "generic",
                  "USP": "generic", "TRADE_NAME": "trade", "RESEARCH_CODE": "code"}
 _CHEM = re.compile(r"\d[,\d]*-|\b(?:\d?h-)|(yl|one|ol|ene|ane|ide|ate|ine|oic|ic acid)\b|benzo|pyran|chromen|"
@@ -212,6 +214,17 @@ Return JSON with only the N labels: {{"generic": [], "trade": [], "foreign": [],
         e["tick"] = e["cls"] in TICK_BY_DEFAULT and not (
             e["cls"] == "generic" and e.get("kind") != "typed" and re.search(r"\d|\bacid\b|\b(?:mono|di|tri)?hydr", e["name"], re.I))
         e["representative"] = False
+    # at most MAX_DEFAULT_TICKS pre-ticked: the typed name, official names (INN, USAN...), the model's generic names,
+    # ChEMBL trade names, then other trade names; shorter names first within each. The rest stay listed, unticked.
+    def rank(k_e):
+        k, e = k_e
+        kind = str(e.get("kind") or "").upper()
+        tier = (0 if e["cls"] == "typed" else 1 if kind in _OFFICIAL else 2 if e["cls"] == "generic" else
+                3 if kind == "TRADE_NAME" else 4)
+        return tier, len(e["name"]), k
+    ticked = sorted((x for x in enumerate(entries) if x[1]["tick"]), key=rank)
+    for _, e in ticked[MAX_DEFAULT_TICKS:]:
+        e["tick"] = False
     chem = [e for e in entries if e["cls"] == "chemical"]
     if chem:                      # the shortest readable chemical name stands for the rest
         rep = max(chem, key=lambda e: (e["name"] != e["name"].upper(), -len(e["name"])))

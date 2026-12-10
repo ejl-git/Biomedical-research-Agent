@@ -68,21 +68,35 @@ def lang_query(code):
 def detect_languages(names, sample=300, deadline_s=60):
     """Every language the compound's papers are written in, with Europe PMC record counts, in alphabetical order.
     A sample of the non-English records shows which languages occur; each is then counted exactly (in parallel).
-    Different codes for the same language (ISO 639-2/B and /T, e.g. 'ger' and 'deu') are merged into one row."""
+    Different codes for the same language (ISO 639-2/B and /T, e.g. 'ger' and 'deu') are merged into one row.
+    Slow answers are asked again (smaller sample, fewer at a time). Returns [] if Europe PMC couldn't be reached,
+    so the caller can say so and offer a retry; a row never has a missing count ("sample_only" marks a language
+    whose exact count failed: its number is the records seen in the sample)."""
     q = names_query(names)
-    recs, _ = epmc_search(f"({q}) NOT LANG:eng", page_size=sample, timeout=deadline_s)
+    recs, hits = epmc_search(f"({q}) NOT LANG:eng", page_size=sample, timeout=deadline_s)
+    if hits is None:
+        recs, hits = epmc_search(f"({q}) NOT LANG:eng", page_size=min(sample, 100), timeout=deadline_s)
+    if hits is None:
+        return []
     seen = {}
     for r in recs:
         c = lang_key(r.get("language") or "")
         if c and c != "eng":
             seen[c] = seen.get(c, 0) + 1                  # 'ger' and 'deu' records count as one language
     codes = ["eng"] + sorted(seen)
-    counts = net.parallel(lambda c: epmc_count(f"({q}) AND {lang_query(c)}"), codes, deadline_s=deadline_s)
+    count = lambda c: epmc_count(f"({q}) AND {lang_query(c)}")
+    counts = net.parallel(count, codes, deadline_s=deadline_s, workers=4)
+    missing = [k for k, n in enumerate(counts) if n is None]
+    if missing:
+        for k, n in zip(missing, net.parallel(count, [codes[k] for k in missing], deadline_s=deadline_s, workers=2)):
+            counts[k] = n
+    if counts[0] is None:                                 # not even English could be counted: report a failure
+        return []
     out = []
     for c, n in zip(codes, counts):
-        n = n if n is not None else seen.get(c)
-        if c == "eng" or n:
-            out.append({"code": c, "name": lang_name(c), "records": n})
+        if c == "eng" or n or seen.get(c):
+            out.append({"code": c, "name": lang_name(c), "records": n if n is not None else seen[c],
+                        "sample_only": n is None})
     return sorted(out, key=lambda x: x["name"].lower())
 
 
