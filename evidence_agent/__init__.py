@@ -20,7 +20,7 @@ from .llm import LLM, MODEL_SETS, MODE_LABELS
 from .names import gather_names, clean_synonym, classify_names, CLASSES
 from .literature import detect_languages, literature_eras, lang_name, lang_key
 from .scope import (check_compound, check_questions, interpret_questions, interpret_question, apply_scope,
-                    scope_text, POPULATIONS)
+                    scope_text, POPULATIONS, SPECIES)
 from .pipeline import Run, STAGES, STAGE_LABELS, DEFAULTS, ROUTES, run_name, estimate
 from .text import time_window
 from .planner import Planner
@@ -28,6 +28,6 @@ from .render import briefing_html, answer_html, citation, reading_level
 
 __all__ = ["Planner", "LLM", "MODEL_SETS", "MODE_LABELS", "gather_names", "clean_synonym", "classify_names", "CLASSES",
            "lang_key", "estimate", "time_window", "interpret_questions", "interpret_question", "apply_scope", "scope_text",
-           "POPULATIONS", "detect_languages", "literature_eras",
+           "POPULATIONS", "SPECIES", "detect_languages", "literature_eras",
            "lang_name", "check_compound", "check_questions", "Run", "ROUTES", "STAGES", "STAGE_LABELS", "DEFAULTS", "run_name",
            "briefing_html", "answer_html", "citation", "reading_level"]

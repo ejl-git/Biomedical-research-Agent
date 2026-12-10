@@ -65,7 +65,7 @@ def lang_query(code):
     return f"LANG:{cs[0]}" if len(cs) == 1 else "(" + " OR ".join(f"LANG:{c}" for c in cs) + ")"
 
 
-def detect_languages(names, sample=300, deadline_s=25):
+def detect_languages(names, sample=300, deadline_s=60):
     """Every language the compound's papers are written in, with Europe PMC record counts, in alphabetical order.
     A sample of the non-English records shows which languages occur; each is then counted exactly (in parallel).
     Different codes for the same language (ISO 639-2/B and /T, e.g. 'ger' and 'deu') are merged into one row."""
@@ -86,17 +86,17 @@ def detect_languages(names, sample=300, deadline_s=25):
     return sorted(out, key=lambda x: x["name"].lower())
 
 
-def literature_eras(names, parts=4, deadline_s=25):
+def literature_eras(names, parts=4, deadline_s=60):
     """Eras cut from the compound's own publication record: Europe PMC counts per decade (in parallel), grouped into
     up to `parts` eras with about the same number of papers each. Returns (eras, decade counts); a general fallback
     if Europe PMC doesn't answer. Each era is [from_year, to_year, label]."""
     q = names_query(names)
     spans = [(1800, 1899)] + [(lo, min(lo + 9, YEAR_NOW)) for lo in range(1900, YEAR_NOW + 1, 10)]
     counts = net.parallel(lambda s: epmc_count(f"({q}) AND PUB_YEAR:[{s[0]} TO {s[1]}]"), spans, deadline_s=deadline_s)
-    if any(c is None for c in counts):
+    if sum(c is None for c in counts) > 2 or all(not c for c in counts):    # one or two lost counts don't matter
         return [[1800, 1969, "up to 1969"], [1970, 1994, "1970-1994"], [1995, 2019, "1995-2019"],
                 [2020, 2100, "2020 onwards"]], None
-    decades = [(lo, hi, n) for (lo, hi), n in zip(spans, counts)]
+    decades = [(lo, hi, n or 0) for (lo, hi), n in zip(spans, counts)]
     while decades and decades[0][2] == 0:                 # start at the compound's first decade in print
         decades.pop(0)
     total = sum(n for _, _, n in decades)

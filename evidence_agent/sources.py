@@ -33,7 +33,8 @@ def rec_from_epmc(x):
             "pages": x.get("pageInfo"), "pmid": x.get("pmid"), "doi": x.get("doi"), "pmcid": x.get("pmcid"),
             "abstract": clean(x.get("abstractText")), "language": (x.get("language") or "eng").lower(),
             "cited_by": x.get("citedByCount", 0), "pub_types": ((x.get("pubTypeList") or {}).get("pubType") or []),
-            "emails": author_emails(x)}
+            "emails": author_emails(x), "open_access": x.get("isOpenAccess") == "Y",
+            "has_pdf": x.get("hasPDF") == "Y", "in_epmc": x.get("inEPMC") == "Y"}
 
 
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -53,7 +54,7 @@ def author_emails(x):
     return out[:3]
 
 
-def epmc_search(query, from_year=None, to_year=None, page_size=25, timeout=20):
+def epmc_search(query, from_year=None, to_year=None, page_size=25, timeout=45):
     """Records matching a Europe PMC query (core results, with abstracts and language). [] if Europe PMC fails."""
     q = f"({query})" + (f" AND PUB_YEAR:[{int(from_year)} TO {int(to_year)}]" if from_year else "")
     data = net.get_json(f"{EPMC}/search", {"query": q, "format": "json", "resultType": "core",
@@ -63,7 +64,7 @@ def epmc_search(query, from_year=None, to_year=None, page_size=25, timeout=20):
     return [rec_from_epmc(x) for x in data.get("resultList", {}).get("result", [])], data.get("hitCount")
 
 
-def epmc_count(query, timeout=12):
+def epmc_count(query, timeout=30):
     """Number of Europe PMC records for a query (None if Europe PMC didn't answer)."""
     data = net.get_json(f"{EPMC}/search", {"query": query, "format": "json", "resultType": "lite", "pageSize": 1},
                         timeout=timeout)
@@ -73,7 +74,7 @@ def epmc_count(query, timeout=12):
         return None
 
 
-def epmc_references(record_id, timeout=20):
+def epmc_references(record_id, timeout=30):
     """The papers a record cites (citation chasing). Works best on reviews."""
     if ":" not in record_id:
         return []
@@ -113,31 +114,92 @@ def epmc_enrich(rec):
     return bool(rec.get("abstract"))
 
 
-def epmc_fulltext_paragraphs(pmcid, timeout=25):
-    r = net.get(f"{EPMC}/{pmcid}/fullTextXML", timeout=timeout)
-    if not r:
-        return []
+def _xml_paragraphs(raw):
+    """Paragraphs of a JATS article. Tolerates a DOCTYPE and named entities (&nbsp; etc.) that ElementTree can't
+    resolve; falls back to a plain <p> scan if the XML still won't parse."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    text = re.sub(r"<!DOCTYPE[^>]*(\[[^\]]*\])?>", "", text, count=1)
+    text = re.sub(r"&(?!amp;|lt;|gt;|quot;|apos;|#)\w+;", " ", text)
     try:
-        root = ET.fromstring(r.content)
+        root = ET.fromstring(text.encode("utf-8"))
+        body = root.find(".//body")
+        paras = [clean("".join(p.itertext())) for p in (body if body is not None else root).iter("p")]
     except ET.ParseError:
-        return []
-    body = root.find(".//body")
-    return [clean("".join(p.itertext())) for p in (body if body is not None else root).iter("p")]
+        paras = [clean(p) for p in re.findall(r"<p[\s>].*?</p>", text, flags=re.S)]
+    return [p for p in paras if p]
+
+
+def epmc_fulltext_paragraphs(pmcid, timeout=40):
+    r = net.get(f"{EPMC}/{pmcid}/fullTextXML", timeout=timeout)
+    return _xml_paragraphs(r.content) if r is not None else []
+
+
+def bioc_paragraphs(pmcid, timeout=40):
+    """NCBI's BioC service for the PMC open-access subset: the same full text in another format, from another host."""
+    data = net.get_json(f"https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_json/{pmcid}/unicode",
+                        timeout=timeout, tries=2)
+    out = []
+    for coll in (data if isinstance(data, list) else [data] if isinstance(data, dict) else []):
+        for doc in (coll or {}).get("documents") or []:
+            for ps in doc.get("passages") or []:
+                kind = str((ps.get("infons") or {}).get("section_type", "")).upper()
+                if kind not in ("REF", "TITLE", "FIG", "TABLE", "COMP_INT", "AUTH_CONT", "ACK_FUND") and len(ps.get("text") or "") > 80:
+                    out.append(clean(ps["text"]))
+    return out
 
 
 # ---------- free legal copies ----------
 def find_free_copy(rec, contact_email):
-    """Europe PMC open access first, then Unpaywall. Never unofficial sources."""
+    """Europe PMC first, then Unpaywall. Never unofficial sources. Unpaywall is skipped (and says so) when no
+    CONTACT_EMAIL is set, because its terms ask callers for one."""
     if rec.get("pmcid"):
-        return {"available": True, "route": "Europe PMC open access", "url": f"https://europepmc.org/article/PMC/{rec['pmcid']}",
-                "pdf_url": None}
-    if rec.get("doi") and contact_email and "example" not in contact_email:
-        data = net.get_json(f"https://api.unpaywall.org/v2/{urllib.parse.quote(rec['doi'])}", {"email": contact_email},
-                            timeout=15)
-        loc = (data or {}).get("best_oa_location") or {}
-        if loc.get("url"):
-            return {"available": True, "route": "Unpaywall", "url": loc["url"], "pdf_url": loc.get("url_for_pdf")}
-    return {"available": False, "route": None, "url": None, "pdf_url": None}
+        return {"available": True, "route": "Europe PMC", "url": f"https://europepmc.org/article/PMC/{rec['pmcid']}",
+                "pdf_url": None, "pmcid": rec["pmcid"]}
+    if not rec.get("doi"):
+        return {"available": False, "route": None, "url": None, "pdf_url": None, "note": "no PMCID or DOI"}
+    if not contact_email or "example" in contact_email:
+        return {"available": False, "route": None, "url": None, "pdf_url": None,
+                "note": "Unpaywall not asked: set CONTACT_EMAIL in the secrets"}
+    data = net.get_json(f"https://api.unpaywall.org/v2/{urllib.parse.quote(rec['doi'])}", {"email": contact_email},
+                        timeout=20)
+    loc = (data or {}).get("best_oa_location") or {}
+    if loc.get("url"):
+        m = re.search(r"PMC\d+", loc.get("url") or "")
+        return {"available": True, "route": "Unpaywall", "url": loc["url"], "pdf_url": loc.get("url_for_pdf"),
+                "pmcid": m.group(0) if m else None}
+    return {"available": False, "route": None, "url": None, "pdf_url": None,
+            "note": "no open-access copy known to Unpaywall" if data else "Unpaywall did not answer"}
+
+
+def full_text(rec, contact_email):
+    """Paragraphs of a free legal full text, trying each route in turn: Europe PMC XML, NCBI BioC, the Europe PMC
+    PDF, then an open-access PDF found by Unpaywall. Returns (paragraphs, route, note) - the note says what was
+    tried when nothing worked, for the run report."""
+    res = find_free_copy(rec, contact_email)
+    tried = []
+    pmcid = res.get("pmcid")
+    if pmcid:
+        paras = epmc_fulltext_paragraphs(pmcid)
+        if paras:
+            return paras, "Europe PMC full text", None
+        tried.append("Europe PMC XML")
+        paras = bioc_paragraphs(pmcid)
+        if paras:
+            return paras, "PMC open access (NCBI BioC)", None
+        tried.append("NCBI BioC")
+        data = download_pdf(f"https://europepmc.org/articles/{pmcid}?pdf=render")
+        paras = pdf_chunks(pdf_text(data)) if data else []
+        if paras:
+            return paras, "Europe PMC PDF", None
+        tried.append("Europe PMC PDF")
+    if res.get("pdf_url"):
+        data = download_pdf(res["pdf_url"])
+        paras = pdf_chunks(pdf_text(data)) if data else []
+        if paras:
+            return paras, "open-access PDF (Unpaywall)", None
+        tried.append("Unpaywall PDF (blocked or not a PDF)")
+    note = res.get("note") or ("no text from: " + ", ".join(tried) if tried else "no free copy found")
+    return [], res.get("route"), note
 
 
 def download_pdf(url, timeout=30):

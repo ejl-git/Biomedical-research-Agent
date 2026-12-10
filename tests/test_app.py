@@ -58,11 +58,11 @@ def test_app_flow():
     click(at, "Check my questions")
     assert any("racing" in e.value for e in at.error)
     assert any("How the agents will read" in m.value for m in at.markdown)
-    assert at.selectbox[0].value == "human and animal"
-    at.selectbox[0].set_value("human").run()                                  # the client narrows it to people
+    assert sorted(at.multiselect[0].value) == ["animal", "human", "in vitro"]     # not limited by the question: all
+    at.multiselect[0].set_value(["human"]).run()                              # the client narrows it to people
     click(at, "Confirm and continue")
     assert at.session_state["questions"][0]["scope"]["population"] == "human"
-    assert "population" in at.session_state["questions"][0]["scope"]["edited"]
+    assert "species" in at.session_state["questions"][0]["scope"]["edited"]
     assert any("Full coverage" in i.value for i in at.info)
     click(at, "Run the agents")
     for _ in range(60):                                  # the run happens in a background thread

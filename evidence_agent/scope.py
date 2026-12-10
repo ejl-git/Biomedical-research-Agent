@@ -81,7 +81,7 @@ def check_questions(llm, drug, names, questions):
     the years the question asks about ([from, to, phrase]), read by code from its wording, or None."""
     qs = [q.strip() for q in questions if q.strip()]
     listing = "\n".join(f"- q{i}: {q}" for i, q in enumerate(qs, 1))
-    got = llm.json(f"""A client of an evidence-review service asks these questions about {drug} (also known as {", ".join(names[:5])}):
+    got = llm.json(f"""Today's date is {today()}. A client of an evidence-review service asks these questions about {drug} (also known as {", ".join(names[:5])}):
 {listing}
 For each question: is it about this compound's evidence (clinical use, safety, adverse events, dosing,
 pharmacokinetics, interactions, efficacy, mechanism, special populations, history, regulation)? Comparisons with other
@@ -106,11 +106,24 @@ Return JSON: {{"q1": {{"on_topic": true, "why": "max 12 words", "search_terms": 
 
 
 # ---------- what each question means: stated assumptions the client confirms before the run ----------
-POPULATIONS = {"human": "People only", "animal": "Animals only", "human and animal": "People and animals",
-               "any": "Any (people, animals and lab studies)"}
-ALLOWED_SPECIES = {"human": {"human"}, "animal": {"animal"}, "human and animal": {"human", "animal"},
-                   "any": {"human", "animal", "in vitro"}}
-_HUMAN_Q = re.compile(r"\b(patients?|people|humans?|volunteers?|adults?|children|clinical|men|women|subjects|infants?)\b", re.I)
+SPECIES = {"human": "People", "animal": "Animals", "in vitro": "Lab studies (in vitro)"}
+POPULATIONS = {"any": "All: people, animals and lab studies", "human": "People only", "animal": "Animals only",
+               "in vitro": "Lab studies only", "human and animal": "People and animals"}
+ALLOWED_SPECIES = {"human": {"human"}, "animal": {"animal"}, "in vitro": {"in vitro"},
+                   "human and animal": {"human", "animal"}, "any": {"human", "animal", "in vitro"}}
+
+
+def population_of(species):
+    """The population label for a set of species (the reverse of ALLOWED_SPECIES)."""
+    sp = set(species or ())
+    return next((k for k, v in ALLOWED_SPECIES.items() if v == sp), "any")
+
+
+def today():
+    import datetime
+    return datetime.date.today().isoformat()
+_HUMAN_Q = re.compile(r"\b(patients?|people|humans?|volunteers?|adults?|child(ren)?|clinical|men|women|subjects|infants?|"
+                      r"neonat\w*|paediatric|pediatric|pregnan\w*|elderly|healthy|clinicians?)\b", re.I)
 _ANIMAL_Q = re.compile(r"\b(animals?|mice|mouse|rats?|dogs?|rabbits?|preclinical|in vivo|murine|rodents?|primates?)\b", re.I)
 
 
@@ -118,8 +131,8 @@ def default_scope(text):
     """Code's reading of a question, used when the model gives no answer."""
     w = time_window(text, YEAR_NOW)
     h, a = bool(_HUMAN_Q.search(text)), bool(_ANIMAL_Q.search(text))
-    pop = "human" if h and not a else "animal" if a and not h else "human and animal"
-    return {"interpretation": text, "population": pop, "from_year": w[0] if w else None, "to_year": w[1] if w else None,
+    pop = "human" if h and not a else "animal" if a and not h else "human and animal" if h and a else "any"
+    return {"interpretation": text, "population": pop, "species": sorted(ALLOWED_SPECIES[pop]), "from_year": w[0] if w else None, "to_year": w[1] if w else None,
             "years_from": f"code: '{w[2]}'" if w else None, "study_types": [], "outcome": "", "assumptions": [],
             "ambiguities": [], "by": "code"}
 
@@ -129,12 +142,13 @@ def interpret_question(llm, drug, text):
     the outcome), with the assumptions and ambiguities stated, for the client to confirm or edit before the run.
     A time window written in the question is read by code and always wins over the model's."""
     base = default_scope(text)
-    got = llm.json(f"""A client asked an evidence-review service this question about {drug}:
+    got = llm.json(f"""Today's date is {today()}. A client asked an evidence-review service this question about {drug}:
 "{text}"
-State how the question should be read, without narrowing it beyond what it says. If it does not say people or
-animals, the population is "human and animal". If it gives no years, from_year and to_year are null.
+State how the question should be read, without narrowing it beyond what it says. The population is "any" (people,
+animals and lab studies) unless the question itself limits it. Relative years ("the last 10 years") count back from
+today's date. If it gives no years, from_year and to_year are null.
 Return JSON: {{"interpretation": "the question restated precisely, max 30 words",
-"population": "human|animal|human and animal|any",
+"population": "any|human|animal|in vitro|human and animal",
 "from_year": null, "to_year": null,
 "study_types": [only if the question limits them, from {STUDY_TYPES}; else []],
 "outcome": "what will count as the answer and in which units, e.g. how doses will be reported; max 25 words",
@@ -147,8 +161,11 @@ Return JSON: {{"interpretation": "the question restated precisely, max 30 words"
     pop = str(got.get("population") or "").lower().strip()
     years = [got.get("from_year"), got.get("to_year")]
     years = [int(y) if isinstance(y, (int, float)) or str(y).isdigit() else None for y in years]
+    pop = pop if pop in POPULATIONS else base["population"]
+    if base["population"] == "any" and pop != "any":
+        pop = "any"                       # the question doesn't limit the population, so neither does the model
     out = {"interpretation": str(got.get("interpretation") or text)[:300],
-           "population": pop if pop in POPULATIONS else base["population"],
+           "population": pop, "species": sorted(ALLOWED_SPECIES[pop]), "proposed_population": pop,
            "from_year": base["from_year"] or years[0], "to_year": base["to_year"] or (years[1] or (YEAR_NOW if years[0] else None)),
            "years_from": base["years_from"] or ("model" if years[0] or years[1] else None),
            "study_types": [t for t in got.get("study_types") or [] if t in STUDY_TYPES],
@@ -172,6 +189,8 @@ def interpret_questions(llm, drug, qs, deadline_s=120):
 
 def apply_scope(q, sc):
     """Store a (possibly client-edited) scope on a question and derive its time window from it."""
+    if sc.get("species"):
+        sc["population"] = population_of(sc["species"])
     q["scope"] = sc
     if sc.get("from_year") or sc.get("to_year"):
         lo, hi = int(sc.get("from_year") or 1800), int(sc.get("to_year") or YEAR_NOW)
@@ -185,7 +204,7 @@ def scope_text(q):
     """One line restating the confirmed scope, for prompts and the briefing."""
     sc = q.get("scope") or {}
     w = q.get("window")
-    parts = [f"population: {POPULATIONS.get(sc.get('population'), 'People and animals').lower()}",
+    parts = [f"population: {POPULATIONS.get(sc.get('population'), POPULATIONS['any']).lower()}",
              f"years: {w[0]}-{min(w[1], YEAR_NOW)}" if w else "years: all",
              "study types: " + (", ".join(sc["study_types"]) if sc.get("study_types") else "all")]
     if sc.get("outcome"):

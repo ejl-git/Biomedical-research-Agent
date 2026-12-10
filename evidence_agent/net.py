@@ -5,29 +5,66 @@ import time
 import concurrent.futures as cf
 import requests
 
+import threading
+import urllib.parse
+
 HEADERS = {"User-Agent": "evidence-agent-student-project/5.0"}
 _SESSION = requests.Session()
 _SESSION.headers.update(HEADERS)
+_SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16))
 _POOL_SIZE = 8
+# At most this many requests at a time to one host: Europe PMC slows down or refuses bursts, and a broad query
+# (one that matches tens of thousands of records) can take 20 seconds or more to answer.
+_PER_HOST = {"www.ebi.ac.uk": 4}
+_LIMITS, _LIMITS_LOCK = {}, threading.Lock()
+FAILURES = []                 # (host, path, reason) of every request that finally failed: shown in the run report
+BACKOFF = [2, 6, 12]
 
 
-def get(url, params=None, timeout=15, tries=2):
-    """GET with a connect/read timeout and one quick retry. Returns the response, or None on failure or a real 'no'."""
+def _limit(host):
+    with _LIMITS_LOCK:
+        if host not in _LIMITS:
+            _LIMITS[host] = threading.BoundedSemaphore(_PER_HOST.get(host, 8))
+        return _LIMITS[host]
+
+
+def get(url, params=None, timeout=15, tries=3):
+    """GET with a connect/read timeout, retried with back-off on timeouts, 429 and 5xx (honouring Retry-After).
+    Returns the response, or None on failure or a real 'no' (400/404/422). Failures are recorded in FAILURES."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    reason = None
     for attempt in range(tries):
+        wait = BACKOFF[min(attempt, len(BACKOFF) - 1)]
         try:
-            r = _SESSION.get(url, params=params, timeout=(5, timeout))
+            with _limit(host):
+                r = _SESSION.get(url, params=params, timeout=(8, timeout))
             if r.status_code == 200:
                 return r
             if r.status_code in (400, 404, 422):
                 return None                      # a real "no": not worth retrying
-        except requests.RequestException:
-            pass
+            reason = f"HTTP {r.status_code}"
+            ra = r.headers.get("Retry-After", "")
+            wait = min(30, int(ra)) if ra.isdigit() else wait
+        except requests.Timeout:
+            reason = "timeout"
+        except requests.RequestException as e:
+            reason = type(e).__name__
         if attempt < tries - 1:
-            time.sleep(1)
+            time.sleep(wait)
+    FAILURES.append((host, urllib.parse.urlsplit(url).path[-40:], reason))
     return None
 
 
-def get_json(url, params=None, timeout=15, tries=2):
+def failure_summary(since=0):
+    """{'www.ebi.ac.uk': {'timeout': 3, 'HTTP 503': 1}} for the failures recorded after index `since`."""
+    out = {}
+    for host, _, reason in FAILURES[since:]:
+        out.setdefault(host, {}).setdefault(reason, 0)
+        out[host][reason] += 1
+    return out
+
+
+def get_json(url, params=None, timeout=15, tries=3):
     r = get(url, params, timeout, tries)
     if r is None:
         return None

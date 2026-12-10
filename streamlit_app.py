@@ -204,6 +204,9 @@ def step_names():
         idx = name_rows(cls)
         if idx:
             st.markdown(f"**{EA.CLASSES.get(cls, 'Names you added')}** ({len(idx)})")
+            if cls == "abbreviation":
+                st.caption("Short forms often mean other things too (for example a lab reagent), so ticking them can "
+                           "bring in many unrelated papers and slow the searches. Leave them unticked unless you need them.")
             ticks.update(names_editor(idx, f"ed_{cls}"))
     chem = name_rows("chemical")
     if chem:
@@ -329,9 +332,10 @@ def step_questions():
                 if notes:
                     st.markdown("\n".join(f"- {_h.escape(n)}" for n in notes))
                 c1, c2 = st.columns(2)
-                pops = list(EA.POPULATIONS)
-                pop = c1.selectbox("Population", pops, index=pops.index(sc["population"]) if sc["population"] in pops else 2,
-                                   format_func=EA.POPULATIONS.get, key=f"pop_{q['key']}_{v}")
+                sp = c1.multiselect("Include studies of", list(EA.SPECIES), default=sc.get("species") or list(EA.SPECIES),
+                                    format_func=EA.SPECIES.get, key=f"pop_{q['key']}_{v}",
+                                    help="All three unless your question limits it. Studies outside what you tick are "
+                                         "set aside and counted in the run report, never used for the answer.")
                 sts = c2.multiselect("Study types (none ticked = all)", EA.text.STUDY_TYPES, default=sc.get("study_types") or [],
                                      key=f"st_{q['key']}_{v}")
                 c1, c2, c3 = st.columns([1, 1, 1])
@@ -343,14 +347,16 @@ def step_questions():
                                      key=f"y1_{q['key']}_{v}", disabled=not limit)
                 outcome = st.text_input("What counts as the answer (e.g. units)", value=sc.get("outcome") or "",
                                         key=f"oc_{q['key']}_{v}")
-                edits[q["key"]] = dict(population=pop, study_types=sts, outcome=outcome,
+                if not sp:
+                    st.warning("Tick at least one kind of study (people, animals or lab studies).")
+                edits[q["key"]] = dict(species=sorted(sp) or sorted(EA.SPECIES), study_types=sts, outcome=outcome,
                                        from_year=int(y0) if limit else None, to_year=int(y1) if limit else None)
         if keep:
             st.success(f"{len(keep)} question(s) ready.")
             if st.button("Confirm and continue", type="primary"):
                 for q in keep:
                     e = edits[q["key"]]
-                    EA.Planner.confirm(q, **{k: e[k] for k in ("population", "study_types", "outcome", "from_year", "to_year")})
+                    EA.Planner.confirm(q, **{k: e[k] for k in ("species", "study_types", "outcome", "from_year", "to_year")})
                 ss["questions"] = keep
                 st.rerun()
 
@@ -579,6 +585,22 @@ def results(run):
         ot = run.meta.get("off_target") or {}
         st.markdown(f"**Off-target uses detected:** {', '.join(ot.get('uses') or []) or 'none'}"
                     + (f" (words that lower a paper's triage score: {', '.join(ot['words'])})" if ot.get("words") else ""))
+        outs = [(i, t) for i, t in S["triage"].items() if t.get("outside_scope")]
+        if outs:
+            st.markdown(f"**Set aside by your confirmed scope:** {len(outs)} paper(s) studied a population outside it "
+                        "(not off-target; shown here so you can check the scope was right)")
+            st.dataframe(pd.DataFrame([{"Year": S["records"][i].get("year"), "Title": S["records"][i].get("title", "")[:120],
+                                        "Why": "; ".join(t["outside_scope"].values())} for i, t in outs]),
+                         width="stretch", hide_index=True)
+        if S["library"]:
+            st.markdown("**Full texts** (free legal copies; the note says why none was found)")
+            st.dataframe(pd.DataFrame([{"Year": S["records"][i].get("year"), "Title": S["records"][i].get("title", "")[:100],
+                                        "Read from": e.get("text_from"), "Route": e.get("route") or "", "Note": e.get("note") or ""}
+                                       for i, e in S["library"].items()]), width="stretch", hide_index=True)
+        netf = {k: v for k, v in (run.meta.get("network") or {}).items() if v}
+        if netf:
+            st.warning("Some requests failed after retries: " + "; ".join(f"{stage}: {v}" for stage, v in netf.items())
+                       + ". Running the stages again (Save tab) retries them.")
         ft = run.meta.get("fake_quote_test")
         if ft:
             st.markdown(f"**Self-test:** a planted fake quote scored {ft['best_overlap']:.0%} word overlap and was "

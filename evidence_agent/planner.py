@@ -11,7 +11,7 @@ What the client confirms is saved with the run, and every later agent works from
 for one population, one kind of question or one compound."""
 from .names import gather_names, classify_names
 from .literature import detect_languages
-from .scope import check_compound, check_questions, interpret_questions, apply_scope, scope_text
+from .scope import check_compound, check_questions, interpret_questions, apply_scope, scope_text, ALLOWED_SPECIES
 
 
 class Planner:
@@ -46,7 +46,10 @@ class Planner:
 
     @staticmethod
     def confirm(question, **edits):
-        """Store the client's edits to a question's scope (population, from_year, to_year, study_types, outcome)."""
+        """Store the client's edits to a question's scope: species (a list of "human", "animal", "in vitro") or
+        population, from_year, to_year, study_types, outcome. The proposal stays in scope["proposed_population"]."""
+        if "population" in edits and "species" not in edits:
+            edits["species"] = sorted(ALLOWED_SPECIES.get(edits["population"], ALLOWED_SPECIES["any"]))
         changed = sorted(k for k, v in edits.items() if (question.get("scope") or {}).get(k) != v)
         return apply_scope(question, dict(question.get("scope") or {}, **edits, edited=changed, confirmed_by_client=True))
 

@@ -16,10 +16,10 @@ from . import net
 from .llm import LLM, now
 from .text import (words, overlap, numbers, to_num, dose_arithmetic_ok, is_second_hand, STUDY_TYPES,
                    CONTROLLED, time_window)
-from .sources import (epmc_search, epmc_references, epmc_enrich, epmc_fulltext_paragraphs, find_free_copy,
-                      download_pdf, pdf_text, pdf_chunks, pick_passages, names_query, YEAR_NOW)
+from .sources import (epmc_search, epmc_references, epmc_enrich, full_text, pdf_text, pdf_chunks, pick_passages,
+                      names_query, YEAR_NOW)
 from .literature import literature_eras, lang_name, lang_key, lang_query
-from .scope import code_on_topic, GENERIC_KEYWORDS, short_terms, ALLOWED_SPECIES, scope_text
+from .scope import code_on_topic, GENERIC_KEYWORDS, short_terms, ALLOWED_SPECIES, scope_text, today
 from .render import citation, reading_level
 
 STAGES = ["scout", "triage", "library", "read", "check", "brief"]
@@ -30,7 +30,7 @@ STAGE_LABELS = {"scout": "Scout: searching every era and language", "triage": "T
 DEFAULTS = {"triage_cap": None, "triage_batch": 10, "min_foreign": 8, "read_cap": None, "page_size": 25,
             "passage_chars": 3500, "overlap_threshold": 0.70, "min_n_for_high": 20, "enrich_max": 30,
             "model_workers": 2, "contact_email": "", "max_language_queries": 12, "sceptic_batch": 40,
-            "brief_max_facts": 60, "resolver_url": "", "spend_limit_per_paper": 0.0}
+            "brief_max_facts": 60, "page_size_names": 100, "resolver_url": "", "spend_limit_per_paper": 0.0}
 # Status of a paper with no free copy: NEEDED -> REQUESTED (the client marks it, saying how) -> RECEIVED (PDF uploaded)
 ROUTES = {"publisher": "publisher site (pay per view or subscription)", "library": "library link resolver",
           "ill": "interlibrary loan / document delivery", "author": "e-mail to the author", "other": "other"}
@@ -99,8 +99,10 @@ class Run:
 
     def allowed_species(self, key):
         """Which kinds of study the client said a question covers. Without a confirmed scope: people and animals."""
-        pop = (self.questions[key].get("scope") or {}).get("population") or "human and animal"
-        return ALLOWED_SPECIES.get(pop, {"human", "animal"})
+        sc = self.questions[key].get("scope") or {}
+        if sc.get("species"):
+            return set(sc["species"])
+        return ALLOWED_SPECIES.get(sc.get("population") or "any", ALLOWED_SPECIES["any"])
 
     def in_window(self, rec, key):
         """Is this paper inside the years question `key` asks about? Papers with no year are kept."""
@@ -219,7 +221,7 @@ class Run:
             self.progress("Scout", "Working out the eras from the compound's own publication record")
             self.meta["eras"], self.meta["decade_counts"] = literature_eras(names)
         eras = self.meta["eras"]
-        topic = " OR ".join(sorted({f'"{t}"' if " " in t else t for q in self.questions.values() for t in q["search_terms"]}))
+        topic = self.topic_query()
         other = [c for c in self.meta["languages"] if c != "eng"][:s["max_language_queries"]]
         jobs = []
         if self.window:
@@ -229,14 +231,17 @@ class Run:
             if not span:
                 continue
             lo, hi = span
-            if "eng" in self.meta["languages"]:
-                jobs.append((f"({nq}) AND ({topic}) AND LANG:eng" if topic else f"({nq}) AND LANG:eng", lo, hi, f"{label}, English, on-topic"))
+            if "eng" in self.meta["languages"]:      # English: the names alone, and the names with the questions' topics
+                jobs.append((f"({nq}) AND LANG:eng", lo, hi, f"{label}, English", s["page_size_names"]))
+                if topic:
+                    jobs.append((f"({nq}) AND ({topic}) AND LANG:eng", lo, hi, f"{label}, English, on-topic", s["page_size"]))
             for c in other:
-                jobs.append((f"({nq}) AND {lang_query(c)}", lo, hi, f"{label}, {lang_name(c)}"))
+                jobs.append((f"({nq}) AND {lang_query(c)}", lo, hi, f"{label}, {lang_name(c)}", s["page_size_names"]))
         self.progress("Scout", f"Sweep: {len(jobs)} searches ({len(eras)} eras x {len(other) + ('eng' in self.meta['languages'])} languages), in parallel")
-        results = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], s["page_size"]), jobs, deadline_s=90)
+        net_mark = len(net.FAILURES)
+        results = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], j[4]), jobs, deadline_s=240)
         sweep = []
-        for (q, lo, hi, desc), res in zip(jobs, results):
+        for (q, lo, hi, desc, _), res in zip(jobs, results):
             recs, hits = res if res else ([], None)
             kept = [r for r in (self.add_record(x, f"sweep: {desc}") for x in recs) if r]
             sweep.append({"search": desc, "hits": hits, "kept": len(kept)})
@@ -245,7 +250,7 @@ class Run:
         # Reference lists of the most-cited reviews: the classic way older papers turn up
         reviews = sorted([r for r in self.state["records"].values() if "Review" in str(r.get("pub_types"))
                           and r["id"].startswith("MED:")], key=lambda r: -int(r.get("cited_by") or 0))[:3]
-        refs = net.parallel(lambda r: epmc_references(r["id"]), reviews, deadline_s=40)
+        refs = net.parallel(lambda r: epmc_references(r["id"]), reviews, deadline_s=90)
         before = len(self.state["records"])
         for r, lst in zip(reviews, refs):
             for x in lst or []:
@@ -260,7 +265,7 @@ class Run:
         thin = [(e, c) for e in eras for c in self.meta["languages"] if cov[e[2]][c] < 3 and e[1] >= first and self.clip(e[0], e[1])]
         jobs = [(f"({nq}) AND {lang_query(c)}", *self.clip(e[0], e[1]), f"gap: {e[2]}, {lang_name(c)}") for e, c in thin][:24]
         before = len(self.state["records"])
-        res = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], s["page_size"]), jobs, deadline_s=60)
+        res = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], s["page_size_names"]), jobs, deadline_s=180)
         for j, rr in zip(jobs, res):
             for x in (rr or ([], None))[0]:
                 self.add_record(x, j[3])
@@ -286,7 +291,7 @@ Return JSON: [{{"terms": "search words without the compound's names", "name": "o
             span = self.clip(int(to_num(g.get("from_year")) or 1800), int(to_num(g.get("to_year")) or YEAR_NOW))
             if span:
                 extra.append((q, span[0], span[1], f"scout agent: {terms or nm or 'names'}"))
-        res = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], s["page_size"]), extra, deadline_s=45)
+        res = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], s["page_size"]), extra, deadline_s=120)
         for j, rr in zip(extra, res):
             for x in (rr or ([], None))[0]:
                 self.add_record(x, j[3])
@@ -297,11 +302,29 @@ Return JSON: [{{"terms": "search words without the compound's names", "name": "o
         todo = sorted([r for r in self.state["records"].values() if not r.get("abstract") and not r.get("enrich_tried")
                        and any(n.lower() in r["title"].lower() for n in names)],
                       key=lambda r: r.get("year") or "9999")[:s["enrich_max"]]
-        found = net.parallel(epmc_enrich, todo, deadline_s=45)
+        found = net.parallel(epmc_enrich, todo, deadline_s=120)
         for r in todo:
             r["enrich_tried"] = True
         self.progress("Scout", f"Abstracts found for {sum(bool(x) for x in found)} of {len(todo)} reference-list papers")
+        self.meta.setdefault("network", {})["scout"] = net.failure_summary(net_mark)
+        if self.meta["network"]["scout"]:
+            self.progress("Scout", f"Some searches failed after retries: {self.meta['network']['scout']} "
+                                   "(the pool may be smaller than it should be; running the stages again retries them)")
         self.off_target_profile()
+
+    def topic_query(self):
+        """The questions' search terms as a Europe PMC OR-list of single words and two-word phrases, with the
+        compound's names taken out (a phrase such as "<name> dosage" would only match that exact wording)."""
+        names = {w for n in self.names for w in words(n)}
+        terms = set()
+        for q in self.questions.values():
+            for t in list(q.get("search_terms") or []) + list(q.get("keywords") or [])[:6]:
+                ws = [w for w in words(t) if w not in names and not w.isdigit() and len(w) > 2]
+                if 1 <= len(ws) <= 2:
+                    terms.add(" ".join(ws))
+                else:
+                    terms.update(ws[:3])
+        return " OR ".join(f'"{t}"' if " " in t else t for t in sorted(terms)[:24])
 
     def off_target_profile(self):
         """General off-target detection: the model sees titles of papers that name the compound and says whether it
@@ -392,11 +415,15 @@ Papers:
 {listing}
 Return a JSON list, one object per paper:
 [{{"p": "P1", "relevant_to": [question keys], "priority": "high|medium|low|none", "read_deeper": true,
-  "off_target": false, "why": "max 15 words", "gist_en": "ONLY for non-English papers: one-sentence English gist, else null"}}]
-priority high = likely contains data answering a question within its confirmed scope (population, years, study types).""", label="triage batch", agent="Triage agent")
+  "species": "human|animal|in vitro|mixed|unknown", "off_target": false, "why": "max 15 words",
+  "gist_en": "ONLY for non-English papers: one-sentence English gist, else null"}}]
+species = who or what the paper studied. off_target = true ONLY when the compound is not used as the substance under
+study (a lab reagent, assay substrate, research tool, or a different substance with a similar name). Never use
+off_target for a paper about the wrong population, years or study type: code applies the confirmed scope itself.
+priority high = likely contains data answering a question.""", label="triage batch", agent="Triage agent")
             return got if isinstance(got, list) else None
 
-        answers = net.parallel(one, batches, deadline_s=300, workers=s["model_workers"])
+        answers = net.parallel(one, batches, deadline_s=120 + 60 * len(batches) / s["model_workers"], workers=s["model_workers"])
         by_model = 0
         for batch, got in zip(batches, answers):
             ans = {}
@@ -415,8 +442,17 @@ priority high = likely contains data answering a question within its confirmed s
                     t = {"relevant_to": [k for k in a.get("relevant_to") or [] if k in self.questions],
                          "priority": "none" if off else pr, "read_deeper": bool(a.get("read_deeper")) and not off,
                          "off_target": off, "why": str(a.get("why") or "")[:150],
-                         "gist_en": a.get("gist_en") if not self.is_english(r) else None, "by": "model"}
+                         "gist_en": a.get("gist_en") if not self.is_english(r) else None, "by": "model",
+                         "species": str(a.get("species") or "unknown").lower()}
                 t["sampled"] = True
+                sp = t.get("species")
+                if sp in ("human", "animal", "in vitro"):     # the confirmed population is a scope filter, not off-target
+                    wrong = [k for k in t["relevant_to"] if sp not in self.allowed_species(k)]
+                    if wrong:
+                        t["outside_scope"] = {k: f"{sp} study; the question covers {', '.join(sorted(self.allowed_species(k)))}" for k in wrong}
+                        t["relevant_to"] = [k for k in t["relevant_to"] if k not in wrong]
+                        if not t["relevant_to"]:
+                            t["read_deeper"], t["why"] = False, (t["why"] + " (outside the confirmed population)").strip()
                 outside = [k for k in t["relevant_to"] if not self.in_window(r, k)]
                 if outside:                                  # the question asks about other years
                     t["outside_window"] = outside
@@ -448,16 +484,15 @@ priority high = likely contains data answering a question within its confirmed s
 
     # ---------- 3. Librarian ----------
     def fetch_text(self, rec):
-        """Free legal full text for one paper (Europe PMC open access, else an Unpaywall PDF). Returns the route."""
-        res = find_free_copy(rec, self.settings["contact_email"])
-        if res["available"] and not rec.get("text"):
-            paras = epmc_fulltext_paragraphs(rec["pmcid"]) if rec.get("pmcid") else []
-            if not paras and res.get("pdf_url"):
-                data = download_pdf(res["pdf_url"])
-                paras = pdf_chunks(pdf_text(data)) if data else []
-            if paras:
-                rec["text"] = pick_passages(paras, self.names, self.keywords(), self.settings["passage_chars"])
-        return res
+        """Free legal full text for one paper (see sources.full_text for the routes tried). Returns a dict for the
+        library entry, with a note saying why when no text was found."""
+        if rec.get("text"):
+            return {"available": True, "route": rec.get("text_route"), "url": None}
+        paras, route, note = full_text(rec, self.settings["contact_email"])
+        if paras:
+            rec["text"] = pick_passages(paras, self.names, self.keywords(), self.settings["passage_chars"])
+            rec["text_route"] = route
+        return {"available": bool(paras), "route": route if paras else None, "url": None, "note": note}
 
     def library(self):
         ids = [i for i in self.to_read_list() if i not in self.state["library"]]
@@ -465,12 +500,14 @@ priority high = likely contains data answering a question within its confirmed s
             ids = ids[: self.settings["read_cap"] * 2]
         recs = [self.state["records"][i] for i in ids]
         self.progress("Librarian", f"Looking for free legal copies of {len(recs)} papers (in parallel)")
-        results = net.parallel(self.fetch_text, recs, deadline_s=120)
+        net_mark = len(net.FAILURES)
+        results = net.parallel(self.fetch_text, recs, deadline_s=120 + 20 * len(recs))
+        self.meta.setdefault("network", {})["library"] = net.failure_summary(net_mark)
         n_free = n_req = n_tr = 0
         for rec, res in zip(recs, results):
             res = res or {"available": False, "route": None}
             t = self.state["triage"][rec["id"]]
-            entry = {"route": res.get("route"), "url": res.get("url"), "text_from": reading_level(rec)}
+            entry = {"route": res.get("route"), "url": res.get("url"), "text_from": reading_level(rec), "note": res.get("note")}
             n_free += bool(rec.get("text"))
             if not self.is_english(rec):
                 if not any(q["record"] == rec["id"] for q in self.state["translation_queue"]):
@@ -642,9 +679,14 @@ Return a JSON list (max 5 facts):
             if not key or not self.in_window(rec, key):
                 continue                                     # not a question, or outside the years it asks about
             n_sub, st = to_num(f.get("n")), str(f.get("study_type") or "other").lower()
+            species = str(f.get("species") or "").lower().strip() or None
+            if st == "in vitro study" or (species and ("vitro" in species or "cell" in species)):
+                species = "in vitro"                          # a lab study is never counted as an animal study
+            elif st == "animal study" and species not in ("animal",):
+                species = "animal"
             fact = {"paper": rec["id"], "question": key, "fact": str(f["fact"])[:300],
                     "study_type": st if st in STUDY_TYPES else "other",
-                    "species": str(f.get("species") or "").lower() or None, "population": f.get("population"),
+                    "species": species, "population": f.get("population"),
                     "n": int(n_sub) if n_sub and n_sub == int(n_sub) else None, "route": f.get("route"),
                     "controlled": f.get("controlled") is True or st in CONTROLLED,
                     "dose": f.get("dose_text"), "dose_mg_per_day": to_num(f.get("dose_mg_per_day_min")),
@@ -866,7 +908,7 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
             listing = "\n".join(f"{lab} [{facts[fid]['status']}{', second-hand' if facts[fid].get('secondary') else ''}] "
                                 f"{self.state['records'][facts[fid]['paper']]['year']} {facts[fid]['study_type']}, "
                                 f"{facts[fid]['species']}, n={facts[fid]['n']}: {facts[fid]['fact']}" for lab, fid in labels.items())
-            got = self.llm.json(f"""Write the answer to this question about {self.drug} using ONLY the facts below.
+            got = self.llm.json(f"""Today's date is {today()}. Write the answer to this question about {self.drug} using ONLY the facts below.
 QUESTION: {q['text']}
 CONFIRMED SCOPE: {scope_text(q)}
 {f"TIME WINDOW: {w[0]}-{min(w[1], YEAR_NOW)}. Say which years the facts actually cover." if w else ""}
@@ -1036,6 +1078,7 @@ Return JSON: {{"in_scope": true, "why": "max 15 words", "keywords": [up to 6 wor
                 "non_english_before_1995": sum(not self.is_english(r) and pre(r) for r in recs),
                 "triaged": len(S["triage"]), "worth_reading": sum(t.get("read_deeper") for t in S["triage"].values()),
                 "off_target": sum(bool(t.get("off_target")) for t in S["triage"].values()),
+                "outside_scope": sum(bool(t.get("outside_scope")) and not t.get("relevant_to") for t in S["triage"].values()),
                 "read": len(S["read"]), "facts": len(S["ledger"]),
                 **{s: sum(f["status"] == s for f in S["ledger"].values()) for s in ("verified", "challenged", "rejected")},
                 "out_of_scope": sum(f["status"] == "out of scope" for f in S["ledger"].values()),

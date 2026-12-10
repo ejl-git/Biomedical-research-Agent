@@ -134,7 +134,8 @@ class FakeLLM:
             for p, title in ps:
                 off = "substrate" in title.lower()
                 out.append({"p": f"P{p}", "relevant_to": ["q1", "q2"], "priority": "none" if off else "high",
-                            "read_deeper": not off, "off_target": off, "why": "test", "gist_en": "gist"})
+                            "read_deeper": not off, "off_target": off, "why": "test", "gist_en": "gist",
+                            "species": "animal" if "rats" in title.lower() else "in vitro" if off else "human"})
             return out
         if label.startswith("read") or label.startswith("investigator: read"):
             prompt = prompt.split("PAPER:", 1)[1].split("Return a JSON list")[0]      # only the paper itself
@@ -343,23 +344,81 @@ def test_confidence_hierarchy():
                                    fact("P2", study_type="case report or series", controlled=False)], "q1") == "low"
 
 
+def test_full_text_parsing_and_routes():
+    from evidence_agent import sources as SRC
+    xml = (b'<?xml version="1.0"?><!DOCTYPE article PUBLIC "-//NLM//DTD JATS" "JATS.dtd"><article><front><p>skip</p></front>'
+           b'<body><p>First paragraph&nbsp;with an entity.</p><p>Second <italic>one</italic>.</p></body></article>')
+    assert SRC._xml_paragraphs(xml) == ["First paragraph with an entity.", "Second one."]
+    assert SRC._xml_paragraphs(b"<article><body><p>Broken & unescaped <p>text</p></body>") != []      # regex fallback
+    # routes: Europe PMC XML fails -> NCBI BioC is tried; no CONTACT_EMAIL -> Unpaywall skipped, and said so
+    calls = []
+    old_get, old_json = net.get, net.get_json
+    net.get = lambda url, *a, **k: calls.append(url) or None
+    net.get_json = lambda url, *a, **k: calls.append(url) or ([{"documents": [{"passages": [
+        {"infons": {"section_type": "RESULTS"}, "text": "Results paragraph that is long enough to be kept by the length filter in the BioC reader, yes indeed."}]}]}]
+        if "BioC" in url else None)
+    try:
+        paras, route, note = SRC.full_text({"pmcid": "PMC1"}, "")
+        assert route == "PMC open access (NCBI BioC)" and paras and any("fullTextXML" in c for c in calls)
+        paras, route, note = SRC.full_text({"doi": "10.1/x"}, "")
+        assert not paras and "CONTACT_EMAIL" in note
+    finally:
+        net.get, net.get_json = old_get, old_json
+
+
+def test_topic_query():
+    llm = FakeLLM()
+    qs = EA.check_questions(llm, DRUG, [DRUG], ["What doses have been given?"])
+    qs[0]["search_terms"] = ["testamide dosage", "Gallofix administration", "dose regimen", "clinical dosing"]
+    run = Run(DRUG, [DRUG, "Gallofix"], ["eng"], qs, "dev", {"why": "t"}, out_dir=tempfile.mkdtemp(), llm=llm)
+    tq = run.topic_query()
+    assert "testamide" not in tq.lower() and "gallofix" not in tq.lower()             # names never inside a phrase
+    assert "dosage" in tq and "administration" in tq and '"dose regimen"' in tq
+
+
+def test_today_in_prompts():
+    llm = FakeLLM()
+    prompts = []
+    orig = llm.json
+    llm.json = lambda prompt, **kw: (prompts.append(prompt), orig(prompt, **kw))[1]
+    EA.interpret_question(llm, DRUG, "What doses were given over the last 10 years?")
+    import datetime
+    assert datetime.date.today().isoformat() in prompts[0]
+
+
 def test_question_scope():
     llm = FakeLLM()
     qs = EA.check_questions(llm, DRUG, [DRUG], ["What doses were given over the last 30 years?", "What doses were given?"])
     EA.interpret_questions(llm, DRUG, qs)
     assert qs[0]["scope"]["from_year"] == T_YEAR - 30 and qs[0]["window"][0] == T_YEAR - 30   # code's reading wins
     assert qs[1]["window"][0] == 1990 and qs[1]["scope"]["years_from"] == "model"
-    assert qs[1]["scope"]["population"] == "human and animal" and qs[1]["scope"]["study_types"] == []
+    assert qs[1]["scope"]["population"] == "any" and qs[1]["scope"]["study_types"] == []      # not limited: all
+    assert set(qs[1]["scope"]["species"]) == {"human", "animal", "in vitro"}
     assert EA.interpret_question(None, DRUG, "What doses were given to patients?")["population"] == "human"
     # the client narrows a question to people: animal facts are out of scope, never challenged
     qs = EA.check_questions(llm, DRUG, [DRUG], ["What adverse events have been reported?", "What doses have been given?"])
     for q in qs:
-        EA.apply_scope(q, dict(EA.interpret_question(None, DRUG, q["text"]), population="human"))
+        EA.apply_scope(q, EA.interpret_question(None, DRUG, q["text"]))
+        EA.Planner.confirm(q, population="human")
     run = Run(DRUG, [DRUG], ["eng"], qs, "dev", {"why": "test"}, out_dir=tempfile.mkdtemp(), llm=llm)
     run.run_all()
-    rat = next(f for f in run.state["ledger"].values() if "Rats" in f["fact"])
-    assert rat["status"] == "out of scope" and rat["paper"] not in [p for a in run.state["briefing"]["answers"].values()
-                                                                   for p in a["fact_ids"]]
+    assert not any("Rats" in f["fact"] for f in run.state["ledger"].values())   # filtered at triage, never read
+    t = run.state["triage"]["MED:11"]                                   # the rat paper: a scope filter, not off-target
+    assert not t["off_target"] and "q2" in t["outside_scope"] and not t["read_deeper"]
+    assert run.summary()["outside_scope"] >= 1
+    # a fact outside the scope that still reaches the ledger is marked, never used in the briefing
+    rec = run.state["records"]["MED:11"]
+    run.facts_from(rec, [{"question": "q2", "fact": "Rats got 25 mg/kg.", "study_type": "animal study", "species": "rat",
+                          "quote": "Rats received testamide 25 mg/kg daily for four weeks."},
+                         {"question": "q2", "fact": "Cells were exposed.", "study_type": "in vitro study", "species": "animal",
+                          "quote": "Rats received testamide 25 mg/kg daily for four weeks."}])
+    run.check(); run.brief()
+    rat = next(f for f in run.state["ledger"].values() if "Rats got" in f["fact"])
+    cell = next(f for f in run.state["ledger"].values() if "Cells" in f["fact"])
+    assert rat["species"] == "animal" and cell["species"] == "in vitro"           # lab study never counts as animal
+    assert rat["status"] == cell["status"] == "out of scope"
+    used = [fid for a in run.state["briefing"]["answers"].values() for fid in a["fact_ids"]]
+    assert not any(run.state["ledger"][fid]["paper"] == "MED:11" for fid in used)
     assert "population: people only" in run.state["briefing"]["answers"]["q2"]["scope"]
     assert "Scope you confirmed" in EA.briefing_html(run.state)
 
