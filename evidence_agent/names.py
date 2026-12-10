@@ -21,10 +21,23 @@ _CHEMBL_USED = {"INN", "USAN", "BAN", "JAN", "TRADE_NAME", "FDA", "USP", "DCF", 
 _CHEMBL_DEFAULT_TICK = {"INN", "USAN", "BAN", "JAN", "TRADE_NAME"}
 
 
+def name_key(s):
+    """Comparison key: case, spacing and punctuation removed. '7-Hydroxy-2H-X' and '7HYDROXY2HX' share a key."""
+    return re.sub(r"[\W_]+", "", str(s or "").lower())
+
+
+def readability(s):
+    """Higher for the form a person would write: mixed case, with its spaces and punctuation."""
+    t = str(s)
+    return (2 * (t != t.upper() and t != t.lower()) + (t != t.upper()) + bool(re.search(r"[\s\-,()]", t)), -len(t))
+
+
 def clean_synonym(s):
     """The cleaned name if it reads like a drug name (INN, chemical, trade or other-script name), else None.
-    'xyzonum [INN-Latin]' becomes 'xyzonum'."""
+    'xyzonum [INN-Latin]' becomes 'xyzonum'; trailing ';' and CAS-index '.beta.' are tidied."""
     t = _QUALIFIER.sub("", str(s or "")).strip().strip('"')
+    t = re.sub(r"\.(alpha|beta|gamma|delta|omega|dl|d|l)\.", r"\1", t, flags=re.I)   # CAS index style '.beta.'
+    t = re.sub(r"[\s;,:.]+$", "", t).strip()
     low = t.lower()
     non_latin = bool(_NON_LATIN.search(t))                         # Cyrillic, CJK, Greek, Arabic... scripts
     if not (2 if non_latin else 4) <= len(t) <= 60:
@@ -39,6 +52,9 @@ def clean_synonym(s):
         return None
     if low.startswith(_CODE_PREFIXES) and re.search(r"\d", t):     # registry and catalogue ids
         return None
+    if t == t.upper() and not re.search(r"[\s\-,()'\[\]]", t) and re.search(r"[A-Z]{3}\d+[A-Z]|\d[A-Z]{3}", t) \
+            and len(t) >= 10:                                       # index form run together: 7HYDROXY4METHYLX
+        return None
     if _REGISTRY_WORDS.search(t) or "[" in t or "]" in t:
         return None
     if not (re.search(r"[A-Za-zÀ-ÿ]{4}", t) or re.search(r"[^\W\d_A-Za-zÀ-ÿ]{2}", t)):
@@ -52,12 +68,22 @@ def gather_names(drug, deadline_s=20):
     drug = re.sub(r"\s+", " ", str(drug)).strip()
     pubchem, chembl = net.parallel(lambda f: f(drug), [pubchem_synonyms, chembl_match], deadline_s=deadline_s)
     pubchem = pubchem or []
-    out, seen = [{"name": drug, "source": "the name you typed", "tick": True}], {drug.lower()}
+    out, seen = [{"name": drug, "source": "the name you typed", "tick": True, "kind": "typed"}], {name_key(drug): 0}
 
-    def add(name, source, tick):
-        if name and name.lower() not in seen:
-            seen.add(name.lower())
-            out.append({"name": name, "source": source, "tick": tick})
+    def add(name, source, tick, kind=None):
+        """Same name in another case or punctuation: keep one entry, in its most readable form."""
+        if not name:
+            return
+        k = name_key(name)
+        if k in seen:
+            old = out[seen[k]]
+            if old["kind"] != "typed" and readability(name) > readability(old["name"]):
+                old["name"] = name
+            old["tick"] = old["tick"] or tick
+            old.setdefault("variants", []).append(name)
+            return
+        seen[k] = len(out)
+        out.append({"name": name, "source": source, "tick": tick, "kind": kind})
 
     for name, kind in (chembl or {}).get("synonyms") or []:
         kind = str(kind or "OTHER").upper()
@@ -65,11 +91,93 @@ def gather_names(drug, deadline_s=20):
             continue
         name = str(name).strip()
         cleaned = name if kind == "RESEARCH_CODE" and 3 <= len(name) <= 20 else clean_synonym(name)
-        add(cleaned, "ChEMBL " + kind.lower().replace("_", " "), kind in _CHEMBL_DEFAULT_TICK)
+        add(cleaned, "ChEMBL " + kind.lower().replace("_", " "), kind in _CHEMBL_DEFAULT_TICK, kind)
     first_pubchem = 0
     for s in pubchem:
         c = clean_synonym(s)
-        if c and c.lower() not in seen:
+        if c and name_key(c) not in seen:
             first_pubchem += 1
             add(c, "PubChem", not chembl and first_pubchem <= 3)    # no ChEMBL entry: tick PubChem's first names
     return {"names": out, "pubchem_found": bool(pubchem), "chembl": chembl, "pubchem_count": len(pubchem)}
+
+
+# ---------- sorting the names: code first, then one batched model request ----------
+CLASSES = {"generic": "Generic and common names", "trade": "Trade names", "foreign": "Other languages and scripts",
+           "chemical": "Chemical names", "abbreviation": "Abbreviations", "code": "Research codes",
+           "related": "Related substances (salts, esters, derivatives)", "junk": "Excluded: not a usable name"}
+TICK_BY_DEFAULT = {"typed", "generic", "trade", "foreign"}
+_CHEMBL_CLASS = {"INN": "generic", "USAN": "generic", "BAN": "generic", "JAN": "generic", "DCF": "generic",
+                 "USP": "generic", "TRADE_NAME": "trade", "RESEARCH_CODE": "code"}
+_CHEM = re.compile(r"\d[,\d]*-|\b(?:\d?h-)|(yl|one|ol|ene|ane|ide|ate|ine|oic|ic acid)\b|benzo|pyran|chromen|"
+                   r"hydroxy|methyl|ethyl|amino|oxo|phenyl|cyclo|carbox", re.I)
+
+
+def guess_class(entry):
+    """Code-only class, used when the model gives no answer."""
+    n, kind = entry["name"], str(entry.get("kind") or "").upper()
+    if entry.get("kind") == "typed":
+        return "typed"
+    if kind in _CHEMBL_CLASS:
+        return _CHEMBL_CLASS[kind]
+    if _NON_LATIN.search(n):
+        return "foreign"
+    if re.fullmatch(r"[A-Z0-9-]{2,8}", n):
+        return "abbreviation"
+    if _CHEM.search(n) and (re.search(r"\d", n) or len(n) > 18):
+        return "chemical"
+    return "generic" if len(n.split()) == 1 else "chemical"
+
+
+def classify_names(llm, drug, entries, batch=150, deadline_s=120):
+    """Sort the names into CLASSES with one model request per 150 names (usually one in all), run in parallel.
+    The model only labels names it was given; code keeps every name, so the client can restore any. Adds "cls",
+    "cls_by", sets "tick" from the class, and marks one representative among the chemical names."""
+    rest = [e for e in entries if e.get("kind") != "typed"]
+    chunks = [rest[i:i + batch] for i in range(0, len(rest), batch)]
+
+    def one(chunk):
+        listing = "\n".join(f"N{i} | {e['name']}" for i, e in enumerate(chunk, 1))
+        got = llm.json(f"""These are synonyms listed for the compound "{drug}" in chemical registries. Registries mix real
+names with catalogue labels, depositor notes and other substances. Sort each one into exactly one class:
+- generic: nonproprietary names (INN, USAN, BAN, JAN) and the everyday names researchers use for this substance
+- trade: brand or proprietary product names
+- foreign: a generic name spelled for another language, or written in another script
+- chemical: systematic, IUPAC, CAS-index or semi-systematic chemical names of this same substance
+- abbreviation: short forms and acronyms
+- code: research or development codes that papers cite (letters plus digits)
+- related: a salt, hydrate, ester, isotope-labelled form, derivative or mixture, not the substance itself
+- junk: not a usable name for this substance: catalogue or depositor labels, product numbers, list fragments,
+  several names run together, or a different substance
+NAMES:
+{listing}
+Return JSON with only the N labels: {{"generic": [], "trade": [], "foreign": [], "chemical": [], "abbreviation": [],
+"code": [], "related": [], "junk": []}}""", label="names: sort", agent="Names")
+        return got if isinstance(got, dict) else None
+
+    answers = net.parallel(one, chunks, deadline_s=deadline_s, workers=2) if (llm and chunks) else [None] * len(chunks)
+    for chunk, got in zip(chunks, answers):
+        labels = {}
+        for cls, ids in (got or {}).items():
+            if cls in CLASSES and isinstance(ids, list):
+                for x in ids:
+                    m = re.fullmatch(r"N?(\d+)", str(x).strip(), re.I)
+                    if m and 0 < int(m.group(1)) <= len(chunk):
+                        labels.setdefault(int(m.group(1)) - 1, cls)
+        for i, e in enumerate(chunk):
+            if i in labels:
+                e["cls"], e["cls_by"] = labels[i], "model"
+            else:
+                e["cls"], e["cls_by"] = guess_class(e), "code"
+            kind = str(e.get("kind") or "").upper()
+            if kind in ("INN", "USAN", "BAN", "JAN", "TRADE_NAME") and e["cls"] == "junk":
+                e["cls"], e["cls_by"] = _CHEMBL_CLASS[kind], "ChEMBL"      # an official name is never excluded
+    for e in entries:
+        if e.get("kind") == "typed":
+            e["cls"], e["cls_by"] = "typed", "you"
+        e["tick"] = e["cls"] in TICK_BY_DEFAULT
+        e["representative"] = False
+    chem = [e for e in entries if e["cls"] == "chemical"]
+    if chem:                      # the shortest readable chemical name stands for the rest
+        rep = max(chem, key=lambda e: (e["name"] != e["name"].upper(), -len(e["name"])))
+        rep["representative"] = rep["tick"] = True
+    return entries

@@ -21,17 +21,24 @@ compound's own registry entries and literature.
 0. **Model mode.** Development (Gemini Flash-Lite) or Final (Gemma 4). Nothing else loads until a mode is chosen.
 1. **Compound.** Any drug or compound. The scope guard refuses things that are not (for example "french fries"),
    with an override that is saved with the run.
-2. **Names.** The full list of known names from PubChem and ChEMBL as checkboxes. Official and trade names are
-   pre-ticked. The client can add names.
-3. **Languages.** The languages the compound's literature is written in, found from Europe PMC, alphabetically, as
-   checkboxes.
-4. **Questions.** No defaults: the client writes their own. Off-topic questions are refused, with an override.
-5. **Run.** Progress is shown stage by stage. Results: Briefing, Evidence, Library (approve library requests, upload
+2. **Names.** Every known name from PubChem and ChEMBL. Code drops registry codes and merges duplicate spellings; one
+   model request sorts the rest into generic, trade, other-language, chemical (one shown, variants folded away),
+   abbreviation, research code, related substance and excluded (catalogue labels and other junk, hidden but
+   restorable). Generic, trade and other-language names are pre-ticked. The client can add names.
+3. **Languages.** The languages the compound's literature is written in, found from Europe PMC (codes for the same
+   language merged), alphabetically. None are ticked; Tick all / Untick all.
+4. **Questions.** No defaults: the client writes their own. Off-topic questions are refused, with an override. One
+   small request per question states how it will be read (population, years, study types, what counts as the answer,
+   assumptions, ambiguities); the client confirms or edits it. Years written in a question ("the last 50 years") are
+   read by code. Every agent then works within the confirmed scope, and the briefing restates it.
+5. **Run.** Full coverage by default: every paper found is triaged and every relevant paper is read. An optional cap
+   (Advanced) limits time and cost, with a rough estimate shown. Progress is shown stage by stage. Results: Briefing, Evidence, Library (approve library requests, upload
    PDFs or expert translations), Ask, Run report, Save.
 
 ## Safeguards kept from v4.x
 Era sweep (eras from the compound's literature), reference chasing, coverage-gap filling, triage, free PDFs, library
-requests approved by a human, the expert-translation rule (non-English papers are not read until an expert translation
+requests approved by a human (approving only adds the paper to a request list the client sends through their own
+library; the app never sends anything), the expert-translation rule (non-English papers are not read until an expert translation
 is uploaded), one paper per Reader request with quotes and dose as written, unit-aware mg/day checks, Sceptic code
 checks (quote overlap at least 70%, numbers, arithmetic) plus a model review with fixed issue codes, off-target and
 reagent detection, second-hand detection, v4.1 confidence rules, and the Investigator's off-topic guard.

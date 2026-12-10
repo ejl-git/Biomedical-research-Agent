@@ -138,3 +138,47 @@ def is_second_hand(rec, f):
         return True
     text = f"{f.get('fact') or ''} {f.get('quote') or ''}"
     return bool(CITED_RESULT.search(text) or CITATION_MARK.search(str(f.get("quote") or "")))
+
+
+# ---------- time windows stated in a question ----------
+_NUM_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+              "ten": 10, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+              "seventy": 70, "eighty": 80, "ninety": 90, "hundred": 100, "a hundred": 100, "a": 1, "a few": 3,
+              "several": 5}
+_N = r"(\d{1,3}|" + "|".join(sorted(map(re.escape, _NUM_WORDS), key=len, reverse=True)) + r")"
+_Y = r"((?:18|19|20)\d\d)(?![\d.,]|\s*(?:mg|g|µg|mcg|ml|iu|units?|%|patients|subjects)\b)"
+
+
+def _n(s):
+    s = s.lower()
+    return int(s) if s.isdigit() else _NUM_WORDS.get(s)
+
+
+def time_window(text, year_now):
+    """The publication years a question asks about, from what it says ('the last 50 years', 'since 1990',
+    'between 1960 and 1980', 'in the 1970s', 'before 2000'). Returns [from_year, to_year, phrase] or None."""
+    t = " " + str(text or "").lower() + " "
+    m = re.search(r"\b(?:last|past|previous|recent)\s+" + _N + r"\s+(year|decade|century|centurie)s?\b", t)
+    if m and _n(m.group(1)):
+        span = _n(m.group(1)) * {"year": 1, "decade": 10, "century": 100, "centurie": 100}[m.group(2)]
+        return [year_now - span, year_now, m.group(0).strip()]
+    m = re.search(r"\b(?:last|past|previous)\s+(decade|century)\b", t)
+    if m:
+        span = 10 if m.group(1) == "decade" else 100
+        return [year_now - span, year_now, m.group(0).strip()]
+    m = re.search(r"\b(?:between|from)\s+" + _Y + r"\s*(?:and|to|until|-|–)\s*" + _Y + r"\b", t) or \
+        re.search(r"\b" + _Y + r"\s*(?:-|–|to)\s*" + _Y + r"\b", t)
+    if m:
+        a, b = sorted((int(m.group(1)), int(m.group(2))))
+        return [a, b, m.group(0).strip()]
+    m = re.search(r"\b(?:in\s+)?the\s+(?:early\s+|late\s+|mid\s+)?((?:18|19|20)\d0)['’]?s\b", t)
+    if m:
+        d = int(re.search(r"(?:18|19|20)\d\d", m.group(0)).group(0)) // 10 * 10
+        return [d, d + 9, m.group(0).strip()]
+    m = re.search(r"\b(?:since|after|from)\s+" + _Y + r"\b", t)
+    if m:
+        return [int(m.group(1)), year_now, m.group(0).strip()]
+    m = re.search(r"\b(?:before|until|up to|prior to|pre-?)\s*" + _Y + r"\b", t)
+    if m:
+        return [1800, int(m.group(1)), m.group(0).strip()]
+    return None

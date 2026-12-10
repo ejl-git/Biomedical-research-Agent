@@ -12,20 +12,23 @@ import threading
 from . import net
 from .llm import LLM, now
 from .text import (words, overlap, numbers, to_num, dose_arithmetic_ok, is_second_hand, STUDY_TYPES,
-                   CONTROLLED)
+                   CONTROLLED, time_window)
 from .sources import (epmc_search, epmc_references, epmc_enrich, epmc_fulltext_paragraphs, find_free_copy,
                       download_pdf, pdf_text, pdf_chunks, pick_passages, names_query, YEAR_NOW)
-from .literature import literature_eras, lang_name
-from .scope import code_on_topic, GENERIC_KEYWORDS, short_terms
+from .literature import literature_eras, lang_name, lang_key, lang_query
+from .scope import code_on_topic, GENERIC_KEYWORDS, short_terms, ALLOWED_SPECIES, scope_text
 from .render import citation, reading_level
 
 STAGES = ["scout", "triage", "library", "read", "check", "brief"]
 STAGE_LABELS = {"scout": "Scout: searching every era and language", "triage": "Triage agent: skimming titles and abstracts",
                 "library": "Librarian: fetching free copies, drafting requests", "read": "Reader: reading papers",
                 "check": "Sceptic: checking every fact", "brief": "Briefing: writing the cited answers"}
-DEFAULTS = {"triage_cap": 40, "triage_batch": 10, "min_foreign": 8, "read_cap": 6, "page_size": 25,
+# triage_cap / read_cap: None means every paper (the default). A client can set a cap to limit time and cost.
+DEFAULTS = {"triage_cap": None, "triage_batch": 10, "min_foreign": 8, "read_cap": None, "page_size": 25,
             "passage_chars": 3500, "overlap_threshold": 0.70, "min_n_for_high": 20, "enrich_max": 30,
-            "model_workers": 2, "contact_email": "", "max_language_queries": 12}
+            "model_workers": 2, "contact_email": "", "max_language_queries": 12, "sceptic_batch": 40,
+            "brief_max_facts": 60}
+SECONDS_PER_CALL = {"dev": 4, "final": 20}       # rough, for the estimate shown before a run
 HUMAN_WORDS = ["patients", "patient", "volunteers", "subjects", "women", "men", "clinical", "children", "healthy"]
 ISSUES = {"duplicate_of": "major", "conflicts_with": "major", "animal_not_human": "major", "per_kg_vs_total": "major",
           "not_about_drug": "major", "overstated": "major", "single_small_study": "minor", "dose_unclear": "minor"}
@@ -48,6 +51,10 @@ class Run:
             "records": {}, "coverage": [], "triage": {}, "library": {}, "outbox": [], "translation_queue": [],
             "inbox": {}, "ledger": {}, "read": [], "briefing": None, "history": [], "trace": [], "calls": [], "asks": []}
         self.state["meta"]["mode"] = mode
+        self.state["meta"]["languages"] = list(dict.fromkeys(lang_key(c) for c in self.state["meta"]["languages"]))
+        for q in self.state["meta"]["questions"]:          # a time window stated in the question ("last 50 years")
+            if "window" not in q:
+                q["window"] = time_window(q["text"], YEAR_NOW)
         self.llm = llm or LLM(mode, call_log=self.state["calls"])
         self.llm.calls = self.state["calls"]
         self.path = os.path.join(out_dir, f"{run_name(self.drug)}_{mode}.json")
@@ -71,6 +78,35 @@ class Run:
     @property
     def questions(self):
         return {q["key"]: q for q in self.meta["questions"]}
+
+    @property
+    def window(self):
+        """Years the run covers: the span of the questions' time windows, or None if any question has none."""
+        ws = [q.get("window") for q in self.questions.values()]
+        if not ws or not all(ws):
+            return None
+        return [min(w[0] for w in ws), max(w[1] for w in ws)]
+
+    def qlist(self):
+        """The questions with the scope the client confirmed, for the agents' prompts."""
+        return "\n".join(f"- {k}: {q['text']}\n  (confirmed scope: {scope_text(q)})" for k, q in self.questions.items())
+
+    def allowed_species(self, key):
+        """Which kinds of study the client said a question covers. Without a confirmed scope: people and animals."""
+        pop = (self.questions[key].get("scope") or {}).get("population") or "human and animal"
+        return ALLOWED_SPECIES.get(pop, {"human", "animal"})
+
+    def in_window(self, rec, key):
+        """Is this paper inside the years question `key` asks about? Papers with no year are kept."""
+        w = self.questions[key].get("window")
+        y = str(rec.get("year", ""))
+        return not w or not y.isdigit() or w[0] <= int(y) <= w[1]
+
+    def clip(self, lo, hi):
+        """An era clipped to the run's window, or None if it falls outside."""
+        w = self.window
+        lo, hi = (max(lo, w[0]), min(hi, w[1])) if w else (lo, hi)
+        return (lo, min(hi, YEAR_NOW)) if lo <= min(hi, YEAR_NOW) else None
 
     def keywords(self, key=None):
         qs = [self.questions[key]] if key else self.questions.values()
@@ -108,7 +144,7 @@ class Run:
         return any(n.lower() in text for n in self.names)
 
     def add_record(self, rec, found_via):
-        lang = (rec.get("language") or "eng").lower()
+        lang = rec["language"] = lang_key(rec.get("language") or "eng")   # 'ger' and 'deu' are one language
         if lang not in self.meta["languages"] and rec["id"] not in self.state["records"]:
             return None                                     # a language the client didn't choose
         old = self.state["records"].get(rec["id"])
@@ -161,12 +197,12 @@ class Run:
     # ---------- 1. Scout ----------
     def lang_filter(self):
         langs = self.meta["languages"]
-        return "" if not langs else " AND (" + " OR ".join(f"LANG:{c}" for c in langs) + ")"
+        return "" if not langs else " AND (" + " OR ".join(lang_query(c) for c in langs) + ")"
 
     def coverage_table(self):
         rows = {}
         for r in self.state["records"].values():
-            key = (self.era_of(r), (r.get("language") or "eng").lower())
+            key = (self.era_of(r), lang_key(r.get("language") or "eng"))
             rows[key] = rows.get(key, 0) + 1
         return {e[2]: {c: rows.get((e[2], c), 0) for c in self.meta["languages"]} for e in self.meta["eras"]}
 
@@ -180,12 +216,17 @@ class Run:
         topic = " OR ".join(sorted({f'"{t}"' if " " in t else t for q in self.questions.values() for t in q["search_terms"]}))
         other = [c for c in self.meta["languages"] if c != "eng"][:s["max_language_queries"]]
         jobs = []
+        if self.window:
+            self.progress("Scout", f"The questions ask about {self.window[0]}-{self.window[1]}: searching those years")
         for lo, hi, label in eras:
-            hi = min(hi, YEAR_NOW)
+            span = self.clip(lo, hi)
+            if not span:
+                continue
+            lo, hi = span
             if "eng" in self.meta["languages"]:
                 jobs.append((f"({nq}) AND ({topic}) AND LANG:eng" if topic else f"({nq}) AND LANG:eng", lo, hi, f"{label}, English, on-topic"))
             for c in other:
-                jobs.append((f"({nq}) AND LANG:{c}", lo, hi, f"{label}, {lang_name(c)}"))
+                jobs.append((f"({nq}) AND {lang_query(c)}", lo, hi, f"{label}, {lang_name(c)}"))
         self.progress("Scout", f"Sweep: {len(jobs)} searches ({len(eras)} eras x {len(other) + ('eng' in self.meta['languages'])} languages), in parallel")
         results = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], s["page_size"]), jobs, deadline_s=90)
         sweep = []
@@ -210,8 +251,8 @@ class Run:
         # Coverage gaps: thin era x language cells get a simpler names-only search (code), then the Scout agent
         # suggests up to 3 more searches from the coverage table (one small model request), which code runs.
         first = (self.meta.get("decade_counts") or [[1800]])[0][0]
-        thin = [(e, c) for e in eras for c in self.meta["languages"] if cov[e[2]][c] < 3 and e[1] >= first]
-        jobs = [(f"({nq}) AND LANG:{c}", e[0], min(e[1], YEAR_NOW), f"gap: {e[2]}, {lang_name(c)}") for e, c in thin][:24]
+        thin = [(e, c) for e in eras for c in self.meta["languages"] if cov[e[2]][c] < 3 and e[1] >= first and self.clip(e[0], e[1])]
+        jobs = [(f"({nq}) AND {lang_query(c)}", *self.clip(e[0], e[1]), f"gap: {e[2]}, {lang_name(c)}") for e, c in thin][:24]
         before = len(self.state["records"])
         res = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], s["page_size"]), jobs, deadline_s=60)
         for j, rr in zip(jobs, res):
@@ -220,6 +261,7 @@ class Run:
         table_txt = "\n".join(f"{era}: " + ", ".join(f"{lang_name(c)} {n}" for c, n in row.items()) for era, row in self.coverage_table().items())
         got = self.llm.json(f"""You are a literature scout for the compound {self.drug} (names: {", ".join(names[:8])}).
 Questions: {"; ".join(q["text"] for q in self.questions.values())}
+{f"The questions ask about {self.window[0]}-{self.window[1]} only." if self.window else ""}
 Papers found so far per era and language:
 {table_txt}
 Suggest up to 3 extra Europe PMC searches that could fill thin cells (e.g. a single name, a trade name, a broader topic).
@@ -233,10 +275,11 @@ Return JSON: [{{"terms": "search words without the compound's names", "name": "o
             terms = " ".join(words(str(g.get("terms") or "")))[:80]
             q = f'"{nm}"' if nm else f"({nq})"
             q += f" AND ({terms})" if terms else ""
-            lang = str(g.get("language") or "").lower()
-            q += f" AND LANG:{lang}" if lang in self.meta["languages"] else self.lang_filter()
-            lo, hi = to_num(g.get("from_year")) or 1800, to_num(g.get("to_year")) or YEAR_NOW
-            extra.append((q, int(lo), int(min(hi, YEAR_NOW)), f"scout agent: {terms or nm or 'names'}"))
+            lang = lang_key(g.get("language")) if g.get("language") else ""
+            q += f" AND {lang_query(lang)}" if lang in self.meta["languages"] else self.lang_filter()
+            span = self.clip(int(to_num(g.get("from_year")) or 1800), int(to_num(g.get("to_year")) or YEAR_NOW))
+            if span:
+                extra.append((q, span[0], span[1], f"scout agent: {terms or nm or 'names'}"))
         res = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], s["page_size"]), extra, deadline_s=45)
         for j, rr in zip(extra, res):
             for x in (rr or ([], None))[0]:
@@ -297,6 +340,8 @@ those papers and rarely appear in clinical papers], "note": "one sentence tellin
         """Balanced sample: non-English papers spread over the languages, a fair share of every era, then the best."""
         s = self.settings
         cands = sorted(cands, key=self.prefilter_score, reverse=True)
+        if not s["triage_cap"] or s["triage_cap"] >= len(cands):
+            return cands                                    # the default: every paper that names the compound
         by_lang = {}
         for r in cands:
             if not self.is_english(r):
@@ -324,8 +369,9 @@ those papers and rarely appear in clinical papers], "note": "one sentence tellin
         named = [r for r in self.state["records"].values() if self.names_drug(r) and r["id"] not in self.state["triage"]]
         sample = self.pick_sample(named)
         self.progress("Triage agent", f"{len(self.state['records'])} papers -> {len(named)} name the compound -> "
-                                      f"{len(sample)} sampled ({sum(not self.is_english(r) for r in sample)} non-English)")
-        qlist = "\n".join(f"- {k}: {q['text']}" for k, q in self.questions.items())
+                                      f"{len(sample)} to triage ({sum(not self.is_english(r) for r in sample)} non-English)"
+                                      + ("" if len(sample) == len(named) else f", capped at {s['triage_cap']}"))
+        qlist = self.qlist()
         note = self.meta.get("off_target", {}).get("note", "")
         batches = [sample[i:i + s["triage_batch"]] for i in range(0, len(sample), s["triage_batch"])]
 
@@ -341,7 +387,7 @@ Papers:
 Return a JSON list, one object per paper:
 [{{"p": "P1", "relevant_to": [question keys], "priority": "high|medium|low|none", "read_deeper": true,
   "off_target": false, "why": "max 15 words", "gist_en": "ONLY for non-English papers: one-sentence English gist, else null"}}]
-priority high = likely contains human data answering a question.""", label="triage batch", agent="Triage agent")
+priority high = likely contains data answering a question within its confirmed scope (population, years, study types).""", label="triage batch", agent="Triage agent")
             return got if isinstance(got, list) else None
 
         answers = net.parallel(one, batches, deadline_s=300, workers=s["model_workers"])
@@ -365,14 +411,34 @@ priority high = likely contains human data answering a question.""", label="tria
                          "off_target": off, "why": str(a.get("why") or "")[:150],
                          "gist_en": a.get("gist_en") if not self.is_english(r) else None, "by": "model"}
                 t["sampled"] = True
+                outside = [k for k in t["relevant_to"] if not self.in_window(r, k)]
+                if outside:                                  # the question asks about other years
+                    t["outside_window"] = outside
+                    t["relevant_to"] = [k for k in t["relevant_to"] if k not in outside]
+                    if not t["relevant_to"]:
+                        t["read_deeper"], t["why"] = False, (t["why"] + " (outside the years asked about)").strip()
                 self.state["triage"][r["id"]] = t
         self.progress("Triage agent", f"Triaged {sum(len(b) for b in batches)} papers ({by_model} by the model, the rest "
                                       f"by keywords); {sum(t['read_deeper'] for t in self.state['triage'].values())} worth reading")
 
     def to_read_list(self):
+        """Every paper triage marked worth reading: best priority first, and within a priority the eras take turns,
+        so a cap (if the client set one) still spreads the reading over the years."""
         order = {"high": 0, "medium": 1, "low": 2}
         ids = [i for i, t in self.state["triage"].items() if t.get("read_deeper")]
-        return sorted(ids, key=lambda i: (order.get(self.state["triage"][i]["priority"], 3), self.state["records"][i].get("year") or ""))
+        out = []
+        for p in sorted({order.get(self.state["triage"][i]["priority"], 3) for i in ids}):
+            by_era = {}
+            for i in sorted(ids, key=lambda i: self.state["records"][i].get("year") or ""):
+                if order.get(self.state["triage"][i]["priority"], 3) == p:
+                    by_era.setdefault(self.era_of(self.state["records"][i]) if self.meta.get("eras") else "", []).append(i)
+            queues = list(by_era.values())
+            while queues:
+                for qu in list(queues):
+                    out.append(qu.pop(0))
+                    if not qu:
+                        queues.remove(qu)
+        return out
 
     # ---------- 3. Librarian ----------
     def fetch_text(self, rec):
@@ -388,7 +454,9 @@ priority high = likely contains human data answering a question.""", label="tria
         return res
 
     def library(self):
-        ids = [i for i in self.to_read_list() if i not in self.state["library"]][: self.settings["read_cap"] * 2]
+        ids = [i for i in self.to_read_list() if i not in self.state["library"]]
+        if self.settings["read_cap"]:
+            ids = ids[: self.settings["read_cap"] * 2]
         recs = [self.state["records"][i] for i in ids]
         self.progress("Librarian", f"Looking for free legal copies of {len(recs)} papers (in parallel)")
         results = net.parallel(self.fetch_text, recs, deadline_s=120)
@@ -418,10 +486,27 @@ priority high = likely contains human data answering a question.""", label="tria
     def approve_request(self, record_id, approve=True):
         for o in self.state["outbox"]:
             if o["record"] == record_id:
-                o["status"] = "APPROVED: request sent to the library" if approve else "DECLINED"
+                o["status"] = "APPROVED: ready for you to send to your library" if approve else "DECLINED"
                 o["decided"] = now()
         self.log("Librarian", "request " + ("approved" if approve else "declined"), record_id)
         self.save()
+
+    def request_list(self, only_approved=True):
+        """Plain-text interlibrary-loan request for the approved papers, for the client to send through their own
+        library. The app never sends anything itself."""
+        S, out = self.state, []
+        items = [o for o in S["outbox"] if o["status"].startswith("APPROVED") or not only_approved and o["status"].startswith("AWAITING")]
+        for k, o in enumerate(items, 1):
+            r = S["records"][o["record"]]
+            ids = " | ".join(x for x in (f"DOI: {r['doi']}" if r.get("doi") else "", f"PMID: {r['pmid']}" if r.get("pmid") else "",
+                                         f"PMCID: {r['pmcid']}" if r.get("pmcid") else "", f"ISSN: {r['issn']}" if r.get("issn") else "") if x)
+            qs = "; ".join(self.questions[q]["text"] for q in S["triage"].get(o["record"], {}).get("relevant_to", []) if q in self.questions)
+            out.append(f"{k}. {o['citation']}\n   {ids or 'no identifiers'}\n   Why needed: {o.get('reason') or '-'}"
+                       + (f"\n   For the question: {qs}" if qs else ""))
+        if not out:
+            return ""
+        return (f"Interlibrary loan / document supply request: {len(out)} article(s)\nCompound under review: {self.drug}\n"
+                f"Prepared {now()[:10]} by the Evidence Agent. Please supply a PDF copy of each article below.\n\n" + "\n\n".join(out))
 
     def add_document(self, record_id, pdf_bytes, expert_translation=False, reread=True):
         """A copy arrived (library loan or expert translation): read its text in, and re-read the paper."""
@@ -470,8 +555,8 @@ Return a JSON list (max 5 facts):
             if not isinstance(f, dict) or not f.get("fact"):
                 continue
             key = question_key or (f.get("question") if f.get("question") in self.questions else None)
-            if not key:
-                continue
+            if not key or not self.in_window(rec, key):
+                continue                                     # not a question, or outside the years it asks about
             n_sub, st = to_num(f.get("n")), str(f.get("study_type") or "other").lower()
             fact = {"paper": rec["id"], "question": key, "fact": str(f["fact"])[:300],
                     "study_type": st if st in STUDY_TYPES else "other",
@@ -491,12 +576,14 @@ Return a JSON list (max 5 facts):
         s = self.settings
         queue = ids or [i for i in self.to_read_list() if i not in self.state["read"]]
         held = [i for i in queue if not self.may_read(self.state["records"][i])]
-        queue = [i for i in queue if i not in held and self.source_text(self.state["records"][i])][: (len(ids) if ids else s["read_cap"])]
+        queue = [i for i in queue if i not in held and self.source_text(self.state["records"][i])]
+        if not ids and s["read_cap"]:
+            queue = queue[: s["read_cap"]]
         if held:
             self.log("Reader", "translation rule: not read", held)
         self.progress("Reader", f"Reading {len(queue)} papers, one per request ({len(held)} non-English held back "
                                 "until an expert translation arrives)")
-        qlist = "\n".join(f"- {k}: {q['text']}" for k, q in self.questions.items())
+        qlist = self.qlist()
         keys = list(self.questions)
 
         def one(rid):
@@ -531,35 +618,55 @@ Return a JSON list (max 5 facts):
         fact["secondary"] = is_second_hand(rec, fact)
         if fact["secondary"]:
             fact["issues"].append(("code", "second-hand: reported from another study, check the original", "minor"))
-        if fact.get("species") and fact["species"] != "human":
-            fact["issues"].append(("code", f"{fact['species']} data, not human", "minor"))
+        allowed = self.allowed_species(fact["question"]) if fact["question"] in self.questions else {"human"}
+        if fact.get("species") and fact["species"] not in allowed:
+            fact["issues"].append(("code", f"{fact['species']} data: outside the confirmed scope "
+                                           f"({' and '.join(sorted(allowed))} only)", "scope"))
+        sts = (self.questions.get(fact["question"], {}).get("scope") or {}).get("study_types")
+        if sts and fact["study_type"] not in sts and fact["study_type"] != "other":
+            fact["issues"].append(("code", f"{fact['study_type']}: outside the confirmed study types", "scope"))
 
     def set_status(self, fact):
         sev = [i[2] for i in fact["issues"]]
-        fact["status"] = "rejected" if "reject" in sev else "challenged" if "major" in sev else "verified"
+        fact["status"] = ("rejected" if "reject" in sev else "out of scope" if "scope" in sev else
+                          "challenged" if "major" in sev else "verified")
         fact["major_issues"] = [i[1] for i in fact["issues"] if i[2] in ("major", "reject")]
 
     def check(self):
         L = self.state["ledger"]
         for f in L.values():
             self.code_check(f)
-        ok = {fid: f for fid, f in L.items() if not any(i[2] == "reject" for i in f["issues"])}
-        labels = {f"F{k}": fid for k, fid in enumerate(ok, 1)}
-        listing = "\n".join(f"{lab} | {ok[fid]['question']} | {self.state['records'][ok[fid]['paper']]['year']} | "
-                            f"{ok[fid]['species']} | {ok[fid]['study_type']} | n={ok[fid]['n']} | {ok[fid]['fact']} | "
-                            f"dose: {ok[fid].get('dose')} | mg/day: {ok[fid].get('dose_mg_per_day_max')}" for lab, fid in labels.items())
-        got = self.llm.json(f"""You are the Sceptic reviewing an evidence ledger about {self.drug}. Look across ALL facts for problems
-code can't see. Allowed issue codes only: {list(ISSUES)}. "not_about_drug" includes papers where the compound is only a
+        ok = {fid: f for fid, f in L.items() if not any(i[2] in ("reject", "scope") for i in f["issues"])}
+        labels = {f"F{k}": fid for k, fid in enumerate(sorted(ok, key=lambda i: ok[i]["question"]), 1)}
+        # Batches of facts (grouped by question, so duplicates and conflicts sit side by side), in parallel
+        labs = list(labels)
+        size = self.settings["sceptic_batch"]
+        batches = [labs[i:i + size] for i in range(0, len(labs), size)]
+
+        def one(batch):
+            listing = "\n".join(f"{lab} | {ok[labels[lab]]['question']} | {self.state['records'][ok[labels[lab]]['paper']]['year']} | "
+                                f"{ok[labels[lab]]['species']} | {ok[labels[lab]]['study_type']} | n={ok[labels[lab]]['n']} | "
+                                f"{ok[labels[lab]]['fact']} | dose: {ok[labels[lab]].get('dose')} | "
+                                f"mg/day: {ok[labels[lab]].get('dose_mg_per_day_max')}" for lab in batch)
+            return self.llm.json(f"""You are the Sceptic reviewing an evidence ledger about {self.drug}. Look across ALL facts for problems
+code can't see. Each question's confirmed scope:
+{self.qlist()}
+Allowed issue codes only: {list(ISSUES)}. "not_about_drug" includes papers where the compound is only a
 lab reagent, research tool or a different substance. Use duplicate_of / conflicts_with with the other fact's label.
 FACTS:
 {listing or "(none)"}
 Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate_of", "other": "F3 or null", "why": "max 20 words"}}]""",
-                            label="sceptic review", agent="Sceptic") if labels else []
+                                 label="sceptic review", agent="Sceptic")
+
+        got = [a for res in net.parallel(one, batches, deadline_s=120 + 120 * len(batches), workers=self.settings["model_workers"])
+               if isinstance(res, list) for a in res]
         n_issues = 0
-        for a in got if isinstance(got, list) else []:
+        for a in got:
             if not isinstance(a, dict) or a.get("f") not in labels or a.get("code") not in ISSUES:
                 continue
             f = L[labels[a["f"]]]
+            if a["code"] == "animal_not_human" and "animal" in self.allowed_species(f["question"]):
+                continue                                     # the client's scope includes animal studies
             other = labels.get(str(a.get("other") or ""))
             f["issues"] = [i for i in f["issues"] if not (i[0] == "sceptic" and i[1].startswith(a["code"]))]
             f["issues"].append(("sceptic", f"{a['code']}{':' + other if other else ''}: {str(a.get('why') or '')[:150]}",
@@ -576,18 +683,29 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
                                  f"({n_issues} issues raised by the Sceptic agent); planted fake quote scored {best:.0%}")
 
     # ---------- 6. Briefing ----------
-    def confidence(self, model_conf, facts):
-        """v4.1 rules in code: 'high' needs a verified, first-hand, controlled human study read beyond the abstract
-        with at least min_n_for_high participants; only small or unsized studies -> 'low'."""
+    def confidence(self, model_conf, facts, key=None):
+        """Rules in code, adapted to the population the client confirmed for the question.
+        People in scope: 'high' needs a verified, first-hand, controlled human study read beyond the abstract with at
+        least min_n_for_high participants; only small or unsized human studies -> 'low'.
+        Animals only: 'high' needs first-hand verified animal studies from at least two papers read beyond the abstract.
+        Always: evidence from a single paper is 'low'; no verified first-hand fact in scope -> 'low'."""
         conf = model_conf if model_conf in ("high", "moderate", "low") else "low"
-        human = [f for f in facts if f["status"] == "verified" and f.get("species") == "human" and not f.get("secondary")]
-        if not human:
+        allowed = self.allowed_species(key) if key in self.questions else {"human"}
+        good = [f for f in facts if f["status"] == "verified" and not f.get("secondary")
+                and (f.get("species") or "human") in allowed]
+        if not good:
             return "low"
         n_min = self.settings["min_n_for_high"]
-        strong = [f for f in human if f["study_type"] in CONTROLLED and f["read_from"] != "abstract only" and (f.get("n") or 0) >= n_min]
+        human = [f for f in good if f.get("species") in ("human", None)]
+        animal = [f for f in good if f.get("species") == "animal"]
+        strong_h = [f for f in human if f["study_type"] in CONTROLLED and f["read_from"] != "abstract only" and (f.get("n") or 0) >= n_min]
+        strong_a = {f["paper"] for f in animal if f["read_from"] != "abstract only"}
+        strong = bool(strong_h) or ("human" not in allowed and len(strong_a) >= 2)
         if conf == "high" and not strong:
             conf = "moderate"
-        if conf != "low" and all((f.get("n") or 0) < n_min for f in human):
+        if conf != "low" and len({f["paper"] for f in good}) < 2 and not strong_h:
+            conf = "low"
+        if conf != "low" and allowed == {"human"} and all((f.get("n") or 0) < n_min for f in human):
             conf = "low"
         return conf
 
@@ -598,6 +716,19 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
         unread = [i for i, t in S["triage"].items() if key in t.get("relevant_to", []) and t.get("priority") == "high"
                   and i not in S["read"] and self.may_read(S["records"][i])]
         out = []
+        w = self.questions[key].get("window")
+        if w:
+            years = sorted(int(S["records"][f["paper"]]["year"]) for f in S["ledger"].values()
+                           if f["question"] == key and f["status"] in ("verified", "challenged")
+                           and str(S["records"][f["paper"]].get("year", "")).isdigit())
+            lo, hi = w[0], min(w[1], YEAR_NOW)
+            if not years:
+                out.append(f"the question asks about {lo}-{hi} ({w[2]}), and no checked evidence from those years yet")
+            else:
+                empty = [d for d in range(lo // 10 * 10, hi + 1, 10) if not any(d <= y <= d + 9 for y in years)]
+                if years[0] - lo > 10 or empty:
+                    out.append(f"the question asks about {lo}-{hi} ({w[2]}), but the checked evidence covers "
+                               f"{years[0]}-{years[-1]}" + (f"; nothing yet from the {', '.join(f'{d}s' for d in empty)}" if empty else ""))
         if tq:
             out.append(f"{len(tq)} relevant non-English paper(s) awaiting expert translation (" +
                        ", ".join(f"{S['records'][t['record']]['year']} {t['language']}" for t in tq[:4]) + ")")
@@ -606,6 +737,25 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
         if unread:
             out.append(f"{len(unread)} high-priority paper(s) not read yet")
         return out
+
+    def pick_facts(self, facts, k):
+        """At most k facts for one briefing request: strongest first (verified, first-hand, human), taking turns over
+        the decades so a long time span stays represented."""
+        if len(facts) <= k:
+            return facts
+        rank = lambda f: (f["status"] != "verified", bool(f.get("secondary")), f.get("species") != "human", -(f.get("n") or 0))
+        by_dec = {}
+        for fid in sorted(facts, key=lambda i: rank(facts[i])):
+            y = str(self.state["records"][facts[fid]["paper"]].get("year", ""))
+            by_dec.setdefault(y[:3] if y.isdigit() else "", []).append(fid)
+        out, queues = [], list(by_dec.values())
+        while queues and len(out) < k:
+            for qu in list(queues):
+                if len(out) < k:
+                    out.append(qu.pop(0))
+                if not qu:
+                    queues.remove(qu)
+        return {fid: facts[fid] for fid in out}
 
     def brief(self):
         L = self.state["ledger"]
@@ -616,26 +766,32 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
         def one(key):
             q = self.questions[key]
             facts = {fid: f for fid, f in L.items() if f["question"] == key and f["status"] in ("verified", "challenged")}
+            all_facts = list(facts.values())
+            facts = self.pick_facts(facts, self.settings["brief_max_facts"])
+            w = q.get("window")
             labels = {f"F{k}": fid for k, fid in enumerate(facts, 1)}
             listing = "\n".join(f"{lab} [{facts[fid]['status']}{', second-hand' if facts[fid].get('secondary') else ''}] "
                                 f"{self.state['records'][facts[fid]['paper']]['year']} {facts[fid]['study_type']}, "
                                 f"{facts[fid]['species']}, n={facts[fid]['n']}: {facts[fid]['fact']}" for lab, fid in labels.items())
             got = self.llm.json(f"""Write the answer to this question about {self.drug} using ONLY the facts below.
 QUESTION: {q['text']}
+CONFIRMED SCOPE: {scope_text(q)}
+{f"TIME WINDOW: {w[0]}-{min(w[1], YEAR_NOW)}. Say which years the facts actually cover." if w else ""}
 FACTS (challenged ones are disputed; say so if you use them):
 {listing or "(no facts yet)"}
-Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1", "sentence": "max 30 words"}}] (max 4),
+Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1", "sentence": "max 30 words"}}] (max 6, spread over the years if you can),
 "confidence": "high|moderate|low", "caveat": "one sentence"}}""", label=f"brief {key}", agent="Briefing") if facts else None
             got = got if isinstance(got, dict) else {}
             pts = [{"fact": labels[p["f"]], "text": str(p.get("sentence") or "")[:250]}
-                   for p in got.get("points") or [] if isinstance(p, dict) and p.get("f") in labels][:4]
+                   for p in got.get("points") or [] if isinstance(p, dict) and p.get("f") in labels][:6]
             answer = str(got.get("answer") or ("No checked evidence answers this yet." if not facts else
                                                "The model gave no answer; see the evidence table."))
             cited = " ".join(facts[p["fact"]]["fact"] + " " + (facts[p["fact"]].get("quote") or "") for p in pts)
             if pts and not numbers(answer) <= numbers(cited + " " + " ".join(f["fact"] for f in facts.values())):
                 answer += " (Some numbers in this answer could not be matched to the cited facts: check the table.)"
             return key, {"question": q["text"], "answer": answer, "points": pts, "caveat": str(got.get("caveat") or ""),
-                         "confidence": self.confidence(got.get("confidence"), list(facts.values())),
+                         "confidence": self.confidence(got.get("confidence"), all_facts, key),
+                         "scope": scope_text(q),
                          "fact_ids": list(facts), "gaps": self.gaps(key)}
 
         for res in net.parallel(one, list(self.questions), deadline_s=400, workers=self.settings["model_workers"]):
@@ -789,8 +945,28 @@ Return JSON: {{"in_scope": true, "why": "max 15 words", "keywords": [up to 6 wor
                 "off_target": sum(bool(t.get("off_target")) for t in S["triage"].values()),
                 "read": len(S["read"]), "facts": len(S["ledger"]),
                 **{s: sum(f["status"] == s for f in S["ledger"].values()) for s in ("verified", "challenged", "rejected")},
+                "out_of_scope": sum(f["status"] == "out of scope" for f in S["ledger"].values()),
                 "library_requests": len(S["outbox"]), "approved": sum(o["status"].startswith("APPROVED") for o in S["outbox"]),
                 "translation_queue": len(S["translation_queue"]), "model_calls": len(S["calls"]),
                 "models_used": sorted({c["model"] for c in S["calls"] if c["ok"]}),
                 "minutes": round(sum((S["meta"].get("stage_seconds") or {}).values()) / 60, 1),
                 "fake_quote_overlap": (S["meta"].get("fake_quote_test") or {}).get("best_overlap")}
+
+
+def estimate(languages, chosen, n_questions, mode, triage_cap=None, read_cap=None, workers=None):
+    """A rough forecast, before a run, of model requests and minutes for the client's choices.
+    languages: detect_languages() rows; chosen: the codes ticked. The Scout keeps at most ~100 papers per language
+    per sweep (4 eras x 25) plus reference lists and gap filling; about 1 in 4 papers is usually worth reading."""
+    chosen = {lang_key(c) for c in chosen}
+    pool = 0
+    for l in languages:
+        if lang_key(l["code"]) in chosen:
+            n = l.get("records") or 0
+            pool += min(n, 250) if l["code"] == "eng" else min(n, 125)
+    triaged = min(pool, triage_cap) if triage_cap else pool
+    english = sum(min(l.get("records") or 0, 250) for l in languages if l["code"] == "eng" and "eng" in chosen)
+    to_read = max(1, round(min(english, triaged) * 0.25))
+    to_read = min(to_read, read_cap) if read_cap else to_read
+    calls = 3 + -(-triaged // DEFAULTS["triage_batch"]) + to_read + -(-to_read * 3 // DEFAULTS["sceptic_batch"]) + n_questions
+    minutes = calls * SECONDS_PER_CALL.get(mode, 10) / (workers or DEFAULTS["model_workers"]) / 60
+    return {"papers": pool, "triaged": triaged, "read": to_read, "calls": calls, "minutes": max(1, round(minutes))}

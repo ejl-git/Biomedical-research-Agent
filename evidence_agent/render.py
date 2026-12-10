@@ -93,7 +93,8 @@ def briefing_html(state):
             f'<div style="margin:14px 0 6px;font-size:14px;font-weight:700">{e(a["question"])} '
             f'<span style="display:inline-block;margin-left:6px;padding:1px 8px;border-radius:9px;font-size:11px;color:{fg};'
             f'background:{bg}">{a["confidence"]} confidence</span></div>'
-            f'<div>{e(a["answer"])}</div><ul style="margin:6px 0 4px 18px;padding:0">{pts}</ul>{extra}'
+            + (f'<div style="font-size:11.5px;color:#555;margin:2px 0 6px">Scope you confirmed: {e(a["scope"])}</div>' if a.get("scope") else "")
+            + f'<div>{e(a["answer"])}</div><ul style="margin:6px 0 4px 18px;padding:0">{pts}</ul>{extra}'
             + (f'<div style="font-size:12px;color:#555"><i>{e(a["caveat"])}</i></div>' if a.get("caveat") else "")
             + (f'<div style="font-size:12px;color:#8a5a00;margin-top:4px"><b>Still missing:</b> {e("; ".join(gaps))}</div>' if gaps else "")
             + changed)

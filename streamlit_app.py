@@ -78,6 +78,7 @@ if "mode" not in ss:
 
 import pandas as pd
 import evidence_agent as EA
+import evidence_agent.text
 
 assert set(MODES) == set(EA.MODEL_SETS)
 MODE_NAME = f"{MODES[ss['mode']][0]} ({MODES[ss['mode']][1]})"
@@ -90,7 +91,8 @@ if ss.get("llm_mode") != ss["mode"]:
         ss["run"].llm = EA.LLM(ss["mode"], call_log=ss["run"].state["calls"])
         ss["run"].mode = ss["run"].state["meta"]["mode"] = ss["mode"]
 LLM = ss["llm"]
-SETUP_KEYS = ("compound", "found", "scope", "names_df", "ed_names", "names", "langs", "ed_langs", "languages", "qtext",
+SETUP_KEYS = ("compound", "found", "scope", "name_rows", "names_ver", "names", "langs", "lang_ticks", "langs_ver",
+              "languages", "qtext",
               "qcheck", "questions", "run", "worker", "last")
 
 with st.sidebar:
@@ -151,41 +153,93 @@ def step_refused():
 # =====================================================================================================================
 # Step 2: names
 # =====================================================================================================================
+def name_rows(cls):
+    return [i for i, n in enumerate(ss["name_rows"]) if n["cls"] == cls]
+
+
+def names_editor(idx, key, height=None):
+    """One tickable table for some of the names; returns {row index: ticked}."""
+    if not idx:
+        return {}
+    df = pd.DataFrame([{"Search": ss["name_rows"][i]["tick"], "Name": ss["name_rows"][i]["name"],
+                        "Source": ss["name_rows"][i]["source"]} for i in idx])
+    ed = st.data_editor(df, hide_index=True, width="stretch", key=f"{key}_{ss['names_ver']}", height=height or "auto",
+                        column_config={"Search": st.column_config.CheckboxColumn(width="small"),
+                                       "Name": st.column_config.TextColumn(disabled=True),
+                                       "Source": st.column_config.TextColumn(disabled=True)})
+    return {i: bool(v) for i, v in zip(idx, ed["Search"])}
+
+
 def step_names():
     found = ss["found"]
     hero(f"Evidence Agent: {ss['compound']}", "Choose the names to search with.", [f"Mode: {MODE_NAME}"])
     step_bar(2)
     st.success(f"**{ss['compound']}**: {ss['scope']['why']}." + (" (Scope guard overridden.)" if ss["scope"].get("overridden") else ""))
+    if "name_rows" not in ss:
+        with st.spinner(f"Sorting {len(found['names'])} registry names (one model request)…"):
+            ss["name_rows"] = EA.classify_names(LLM, ss["compound"], [dict(n) for n in found["names"]])
+        ss["names_ver"] = time.time_ns()           # a fresh widget key per compound, so old ticks never carry over
+    rows = ss["name_rows"]
     st.subheader("Which names should the agents search for?")
-    st.caption(f"Every name this compound is known by in PubChem and ChEMBL ({len(found['names'])} after removing "
-               "registry codes and catalogue entries). Generic and trade names are pre-ticked. Tick the ones you want, "
-               "and add rows for names you know.")
-    if "names_df" not in ss:
-        ss["names_df"] = pd.DataFrame([{"Search": n["tick"], "Name": n["name"], "Source": n["source"]} for n in found["names"]])
+    n_junk = len(name_rows("junk"))
+    st.caption(f"{len(rows)} names from PubChem and ChEMBL, after code removed registry codes, catalogue numbers and "
+               f"duplicate spellings, and the model sorted the rest. Generic, trade and other-language names are "
+               f"pre-ticked. {n_junk} entries that aren't usable names are set aside below; you can restore any of them.")
     c1, c2, _ = st.columns([1, 1, 4])
-    if c1.button("Tick all"):
-        ss["names_df"] = ss["names_df"].assign(Search=True); ss.pop("ed_names", None); st.rerun()
-    if c2.button("Untick all"):
-        ss["names_df"] = ss["names_df"].assign(Search=False); ss.pop("ed_names", None); st.rerun()
-    edited = st.data_editor(ss["names_df"], num_rows="dynamic", hide_index=True, width="stretch", key="ed_names", height=420,
-                            column_config={"Search": st.column_config.CheckboxColumn(default=True),
-                                           "Name": st.column_config.TextColumn(required=True),
-                                           "Source": st.column_config.TextColumn(disabled=True, default="you")})
-    chosen = [str(r["Name"]).strip() for _, r in edited.iterrows()
-              if r.get("Search") is True and str(r.get("Name") or "").strip() not in ("", "None")]
+    if c1.button("Tick all", key="names_all"):
+        for n in rows:
+            n["tick"] = n["cls"] != "junk" or n["tick"]
+        ss["names_ver"] += 1; st.rerun()
+    if c2.button("Untick all", key="names_none"):
+        for n in rows:
+            n["tick"] = n["cls"] == "typed"
+        ss["names_ver"] += 1; st.rerun()
+    ticks = {i: True for i in name_rows("typed")}
+    for cls in ("added", "generic", "trade", "foreign", "abbreviation", "code"):
+        idx = name_rows(cls)
+        if idx:
+            st.markdown(f"**{EA.CLASSES.get(cls, 'Names you added')}** ({len(idx)})")
+            ticks.update(names_editor(idx, f"ed_{cls}"))
+    chem = name_rows("chemical")
+    if chem:
+        rep = [i for i in chem if rows[i].get("representative")]
+        rest = [i for i in chem if i not in rep]
+        st.markdown(f"**{EA.CLASSES['chemical']}** ({len(chem)}: one shown, the variants below)")
+        ticks.update(names_editor(rep, "ed_chem_rep"))
+        if rest:
+            with st.expander(f"{len(rest)} more chemical-name variants"):
+                ticks.update(names_editor(rest, "ed_chem_rest", height=min(420, 38 + 35 * len(rest))))
+    for cls, label in (("related", f"{EA.CLASSES['related']}: unticked by default"),
+                       ("junk", f"Show excluded ({n_junk}): catalogue labels, run-together names, other substances")):
+        idx = name_rows(cls)
+        if idx:
+            with st.expander(f"{label} ({len(idx)})" if cls == "related" else label):
+                ticks.update(names_editor(idx, f"ed_{cls}", height=min(420, 38 + 35 * len(idx))))
+    with st.form("add_name_form", clear_on_submit=True):
+        c1, c2 = st.columns([4, 1])
+        new = c1.text_input("Add a name you know", label_visibility="collapsed", placeholder="Add a name you know")
+        if c2.form_submit_button("Add", width="stretch") and new.strip():
+            for i, v in ticks.items():
+                rows[i]["tick"] = v
+            if new.strip().lower() not in {n["name"].lower() for n in rows}:
+                rows.append({"name": new.strip(), "source": "you", "tick": True, "cls": "added", "cls_by": "you"})
+            ss["names_ver"] += 1; st.rerun()
+    chosen = [rows[i]["name"] for i in sorted(ticks) if ticks[i]]
     if ss["compound"].lower() not in [c.lower() for c in chosen]:
         chosen = [ss["compound"]] + chosen
     st.caption(f"{len(chosen)} names chosen ({ss['compound']} itself is always searched).")
     c1, c2 = st.columns([3, 1])
     if c1.button("Continue", type="primary", width="stretch"):
+        for i, v in ticks.items():
+            rows[i]["tick"] = v
         ss["names"] = chosen
         st.rerun()
     if c2.button("Back", width="stretch"):
-        reset("compound", "found", "scope", "names_df", "ed_names"); st.rerun()
+        reset("compound", "found", "scope", "name_rows", "names_ver"); st.rerun()
 
 
 # =====================================================================================================================
-# Step 3: languages
+# Step 3: languages (nothing ticked: the client chooses)
 # =====================================================================================================================
 def step_languages():
     hero(f"Evidence Agent: {ss['compound']}", "Choose the languages to cover.", [f"Mode: {MODE_NAME}", f"{len(ss['names'])} names"])
@@ -193,26 +247,37 @@ def step_languages():
     if "langs" not in ss:
         with st.spinner("Finding which languages this compound's literature is written in (Europe PMC)…"):
             ss["langs"] = EA.detect_languages(ss["names"])
+        ss["lang_ticks"], ss["langs_ver"] = {l["code"]: False for l in ss["langs"]}, time.time_ns()
     st.subheader("Which languages should the agents cover?")
-    st.caption("Found in Europe PMC for the names you chose, in alphabetical order. Non-English papers are searched and "
-               "triaged, but only count as evidence once an expert translation arrives (the translation rule).")
+    st.caption("Found in Europe PMC for the names you chose, in alphabetical order. None are ticked: choose the ones you "
+               "want. Non-English papers are searched and triaged, but only count as evidence once an expert translation "
+               "arrives (the translation rule).")
     if not ss["langs"]:
-        st.warning("Europe PMC didn't answer, so no languages could be detected. English is used.")
+        st.warning("Europe PMC didn't answer, so no languages could be detected. English is offered.")
         ss["langs"] = [{"code": "eng", "name": "English", "records": None}]
-    edited = st.data_editor(pd.DataFrame([{"Cover": True, "Language": l["name"], "Papers in Europe PMC": l["records"],
-                                           "Code": l["code"]} for l in ss["langs"]]),
-                            hide_index=True, width="stretch", key="ed_langs",
+        ss["lang_ticks"] = {"eng": False}
+    c1, c2, _ = st.columns([1, 1, 4])
+    if c1.button("Tick all", key="langs_all"):
+        ss["lang_ticks"] = {c: True for c in ss["lang_ticks"]}; ss["langs_ver"] += 1; st.rerun()
+    if c2.button("Untick all", key="langs_none"):
+        ss["lang_ticks"] = {c: False for c in ss["lang_ticks"]}; ss["langs_ver"] += 1; st.rerun()
+    edited = st.data_editor(pd.DataFrame([{"Cover": ss["lang_ticks"].get(l["code"], False), "Language": l["name"],
+                                           "Papers in Europe PMC": l["records"], "Code": l["code"]} for l in ss["langs"]]),
+                            hide_index=True, width="stretch", key=f"ed_langs_{ss['langs_ver']}",
                             column_config={"Cover": st.column_config.CheckboxColumn(),
                                            "Language": st.column_config.TextColumn(disabled=True),
                                            "Papers in Europe PMC": st.column_config.NumberColumn(disabled=True),
                                            "Code": st.column_config.TextColumn(disabled=True)})
     chosen = [r["Code"] for _, r in edited.iterrows() if r["Cover"]]
+    if not chosen:
+        st.info("Tick at least one language to continue.")
     c1, c2 = st.columns([3, 1])
     if c1.button("Continue", type="primary", width="stretch", disabled=not chosen):
+        ss["lang_ticks"] = {r["Code"]: bool(r["Cover"]) for _, r in edited.iterrows()}
         ss["languages"] = chosen
         st.rerun()
     if c2.button("Back", width="stretch"):
-        reset("names", "langs", "ed_langs"); st.rerun()
+        reset("names", "langs", "lang_ticks", "langs_ver"); st.rerun()
 
 
 # =====================================================================================================================
@@ -233,8 +298,10 @@ def step_questions():
         if not qs:
             st.warning("Write at least one question.")
         else:
-            with st.spinner("Checking the questions are about the compound's evidence…"):
-                ss["qcheck"], ss["qtext"] = EA.check_questions(LLM, ss["compound"], ss["names"], qs), text
+            with st.spinner("Checking the questions and working out how to read each one…"):
+                qc = EA.check_questions(LLM, ss["compound"], ss["names"], qs)
+                EA.interpret_questions(LLM, ss["compound"], qc)      # one small request per question, in parallel
+                ss["qcheck"], ss["qtext"], ss["qcheck_ver"] = qc, text, time.time_ns()
             st.rerun()
     if c2.button("Back", width="stretch"):
         reset("languages", "qcheck"); st.rerun()
@@ -244,8 +311,44 @@ def step_questions():
             q["override"] = st.checkbox("Keep it anyway (override)", key=f"ovr_{q['key']}")
         keep = [q for q in ss["qcheck"] if q["on_topic"] or q.get("override")]
         if keep:
+            st.markdown("#### How the agents will read your questions")
+            st.caption("Check these before the run. The agents search, triage, check and grade confidence within the "
+                       "scope you confirm here, and the briefing restates it. Change anything that isn't what you meant.")
+        edits = {}
+        for q in keep:
+            sc, v = q["scope"], ss["qcheck_ver"]
+            with st.container(border=True):
+                st.markdown(f"**{q['text']}**")
+                st.caption(f"Read as: {sc['interpretation']}")
+                notes = [f"Assumption: {x}" for x in sc.get("assumptions") or []] + \
+                        [f"To clarify: {x}" for x in sc.get("ambiguities") or []]
+                if notes:
+                    st.markdown("\n".join(f"- {_h.escape(n)}" for n in notes))
+                c1, c2 = st.columns(2)
+                pops = list(EA.POPULATIONS)
+                pop = c1.selectbox("Population", pops, index=pops.index(sc["population"]) if sc["population"] in pops else 2,
+                                   format_func=EA.POPULATIONS.get, key=f"pop_{q['key']}_{v}")
+                sts = c2.multiselect("Study types (none ticked = all)", EA.text.STUDY_TYPES, default=sc.get("study_types") or [],
+                                     key=f"st_{q['key']}_{v}")
+                c1, c2, c3 = st.columns([1, 1, 1])
+                limit = c1.checkbox("Limit the years", value=bool(sc.get("from_year")), key=f"yl_{q['key']}_{v}",
+                                    help=("Read from your question: " + sc["years_from"]) if sc.get("years_from") else None)
+                this_year = datetime.date.today().year
+                y0 = c2.number_input("From", 1800, this_year, int(sc.get("from_year") or 1950), key=f"y0_{q['key']}_{v}", disabled=not limit)
+                y1 = c3.number_input("To", 1800, this_year, int(min(sc.get("to_year") or this_year, this_year)),
+                                     key=f"y1_{q['key']}_{v}", disabled=not limit)
+                outcome = st.text_input("What counts as the answer (e.g. units)", value=sc.get("outcome") or "",
+                                        key=f"oc_{q['key']}_{v}")
+                edits[q["key"]] = dict(sc, population=pop, study_types=sts, outcome=outcome,
+                                       from_year=int(y0) if limit else None, to_year=int(y1) if limit else None,
+                                       confirmed_by_client=True)
+        if keep:
             st.success(f"{len(keep)} question(s) ready.")
-            if st.button("Continue", type="primary"):
+            if st.button("Confirm and continue", type="primary"):
+                for q in keep:
+                    changed = {k for k in ("population", "study_types", "outcome", "from_year", "to_year")
+                               if edits[q["key"]].get(k) != q["scope"].get(k)}
+                    EA.apply_scope(q, dict(edits[q["key"]], edited=sorted(changed)))
                 ss["questions"] = keep
                 st.rerun()
 
@@ -259,10 +362,22 @@ def step_run_setup():
     step_bar(5)
     st.markdown("**Names:** " + ", ".join(ss["names"]) + "  \n**Languages:** " +
                 ", ".join(EA.lang_name(c) for c in ss["languages"]) + "  \n**Questions:**\n" +
-                "\n".join(f"- {q['text']}" + (" *(scope guard overridden)*" if q.get("override") else "") for q in ss["questions"]))
-    c1, c2 = st.columns(2)
-    read_cap = c1.slider("Papers to read in depth", 2, 12, 6, help="One model request each.")
-    triage_cap = c2.slider("Papers to triage", 20, 80, 40, step=10, help="About one model request per 10 papers.")
+                "\n".join(f"- {q['text']}" + (" *(scope guard overridden)*" if q.get("override") else "") +
+                          f"  \n  <small>Scope: {_h.escape(EA.scope_text(q))}</small>" for q in ss["questions"]), unsafe_allow_html=True)
+    st.info("**Full coverage.** The Triage agent skims every paper found (10 per request), and the Reader reads every "
+            "paper it marks relevant (one per request), so nothing is left out for cost reasons.")
+    read_cap = triage_cap = None
+    with st.expander("Advanced: limit time and cost"):
+        st.caption("Only needed to keep a run short on purpose, for example on a low daily model limit. A limited run "
+                   "says so in its report, and the briefing lists relevant papers it didn't read.")
+        if st.checkbox("Limit the number of papers", key="use_caps"):
+            c1, c2 = st.columns(2)
+            triage_cap = int(c1.number_input("Most papers to triage", 10, 2000, 200, step=10))
+            read_cap = int(c2.number_input("Most papers to read", 1, 500, 30, step=5))
+    est = EA.estimate(ss["langs"], ss["languages"], len(ss["questions"]), ss["mode"], triage_cap, read_cap)
+    st.caption(f"Rough estimate for {MODE_NAME} mode: about {est['papers']} papers found, {est['triaged']} triaged, "
+               f"{est['read']} read; about {est['calls']} model requests and {est['minutes']} minutes. The real numbers "
+               "depend on what the Scout finds.")
     c1, c2 = st.columns([3, 1])
     if c1.button("Run the agents", type="primary", width="stretch"):
         setup_calls = list(LLM.calls)
@@ -270,7 +385,9 @@ def step_run_setup():
                      settings={"read_cap": read_cap, "triage_cap": triage_cap,
                                "contact_email": os.environ.get("CONTACT_EMAIL", "")}, llm=EA.LLM(ss["mode"]))
         run.state["calls"][:0] = setup_calls
-        run.meta["setup"] = {"names_offered": len(ss["found"]["names"]), "languages_found": ss["langs"]}
+        run.meta["setup"] = {"names_offered": len(ss["name_rows"]), "languages_found": ss["langs"], "estimate": est,
+                             "names_sorted": [{k: n.get(k) for k in ("name", "cls", "cls_by", "tick")} for n in ss["name_rows"]],
+                             "caps": {"triage": triage_cap, "read": read_cap}}
         ss["run"] = run
         ss["worker"] = threading.Thread(target=run.run_all, daemon=True)
         ss["worker"].start()
@@ -314,7 +431,9 @@ def results(run):
         else:
             st.info("No facts yet.")
     with tabs[2]:
-        st.markdown("**Library requests** (papers with no free copy). Approve the ones you want requested.")
+        st.markdown("**Library requests** (papers with no free copy). Approve the ones you want, then send the request "
+                    "list below through your own library or document-supply service. **The app never sends anything:** "
+                    "approving only adds a paper to your request list. When a PDF arrives, upload it further down.")
         for o in [o for o in S["outbox"] if o["status"].startswith("AWAITING")]:
             c1, c2, c3 = st.columns([6, 1, 1])
             c1.caption(o["citation"][:220])
@@ -324,6 +443,12 @@ def results(run):
                 run.approve_request(o["record"], False); st.rerun()
         st.dataframe(pd.DataFrame([{"Citation": o["citation"][:160], "Why": o["reason"], "Status": o["status"]}
                                    for o in S["outbox"]], columns=["Citation", "Why", "Status"]), width="stretch", hide_index=True)
+        req = run.request_list()
+        if req:
+            st.markdown("**Your request list** (approved papers: copy it, or download it and send it to your library)")
+            st.code(req, language=None)
+            st.download_button("Download the request list (.txt)", req, file_name=f"{EA.run_name(run.drug)}_library_requests.txt",
+                               mime="text/plain")
         st.markdown("**Expert-translation queue** (machine gists are for triage only, never evidence)")
         st.dataframe(pd.DataFrame([{"Language": q["language"], "Citation": q["citation"][:160],
                                     "Gist (machine)": q.get("gist (machine, triage only)") or "", "Status": q["status"]}

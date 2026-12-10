@@ -25,18 +25,59 @@ def lang_name(code):
     return c
 
 
+def _lang(code):
+    c = str(code or "").strip().lower()
+    if pycountry is None or not c:
+        return None
+    for field in ("alpha_3", "bibliographic", "alpha_2"):
+        try:
+            found = pycountry.languages.get(**{field: c})
+        except (KeyError, LookupError):
+            found = None
+        if found is not None:
+            return found
+    return None
+
+
+def lang_key(code):
+    """One code per language, whichever form a record uses: 'ger' and 'deu' are both German -> 'deu';
+    'fre'/'fra' -> 'fra', 'chi'/'zho' -> 'zho'. English is always 'eng'."""
+    c = str(code or "eng").strip().lower()
+    if c in ("", "en", "eng", "english"):
+        return "eng"
+    found = _lang(c)
+    return found.alpha_3 if found is not None else c
+
+
+def lang_codes(code):
+    """Every three-letter code Europe PMC may use for this language (bibliographic and terminology forms)."""
+    key = lang_key(code)
+    found = _lang(key)
+    codes = {key, str(code or "").strip().lower()}
+    if found is not None:
+        codes |= {getattr(found, "alpha_3", key), getattr(found, "bibliographic", key)}
+    return sorted(c for c in codes if c and len(c) == 3)
+
+
+def lang_query(code):
+    """Europe PMC filter for one language, all its codes: '(LANG:deu OR LANG:ger)'."""
+    cs = lang_codes(code)
+    return f"LANG:{cs[0]}" if len(cs) == 1 else "(" + " OR ".join(f"LANG:{c}" for c in cs) + ")"
+
+
 def detect_languages(names, sample=300, deadline_s=25):
     """Every language the compound's papers are written in, with Europe PMC record counts, in alphabetical order.
-    A sample of the non-English records shows which languages occur; each is then counted exactly (in parallel)."""
+    A sample of the non-English records shows which languages occur; each is then counted exactly (in parallel).
+    Different codes for the same language (ISO 639-2/B and /T, e.g. 'ger' and 'deu') are merged into one row."""
     q = names_query(names)
     recs, _ = epmc_search(f"({q}) NOT LANG:eng", page_size=sample, timeout=deadline_s)
     seen = {}
     for r in recs:
-        c = (r.get("language") or "").lower()
+        c = lang_key(r.get("language") or "")
         if c and c != "eng":
-            seen[c] = seen.get(c, 0) + 1
+            seen[c] = seen.get(c, 0) + 1                  # 'ger' and 'deu' records count as one language
     codes = ["eng"] + sorted(seen)
-    counts = net.parallel(lambda c: epmc_count(f"({q}) AND LANG:{c}"), codes, deadline_s=deadline_s)
+    counts = net.parallel(lambda c: epmc_count(f"({q}) AND {lang_query(c)}"), codes, deadline_s=deadline_s)
     out = []
     for c, n in zip(codes, counts):
         n = n if n is not None else seen.get(c)

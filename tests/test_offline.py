@@ -11,9 +11,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import evidence_agent as EA
 from evidence_agent import net, text as T
 from evidence_agent.pipeline import Run
+from evidence_agent.sources import YEAR_NOW as T_YEAR
 
 DRUG = "Testamide"
-LANG_COUNTS = {"eng": 900, "ger": 40, "jpn": 25, "fre": 12}
+LANG_COUNTS = {"eng": 900, "ger": 40, "deu": 5, "jpn": 25, "fre": 12}
 
 
 def record(i, year, lang, title, abstract, **kw):
@@ -39,6 +40,8 @@ PAPERS = [
     record(8, 2023, "eng", "Testamide for a new indication: phase II trial",
            "Forty adults received testamide 1200 mg per day. Headache was the most common adverse event."),
     record(9, 1979, "kor", "[Testamide in Korea]", "Korean study."),        # a language the client won't choose
+    record(11, 2005, "eng", "Testamide dosing in rats", "Rats received testamide 25 mg/kg daily for four weeks."),
+    record(10, 1972, "deu", "[Testamide in der Praxis]", "Testamide bei 20 Patienten."),   # German under its other code
 ]
 
 
@@ -48,7 +51,9 @@ def fake_get_json(url, params=None, timeout=15, tries=2):
         if DRUG.lower() not in url.lower():
             return None
         return {"InformationList": {"Information": [{"Synonym": [DRUG, "Testamidum [INN-Latin]", "Testamid", "12345-67-8",
-                "NSC 99999", "TESTAMIDE SODIUM", "Testamide standard solution", "テスタミド", "UNII-ABC123XYZ"]}]}}
+                "NSC 99999", "TESTAMIDE SODIUM", "Testamide standard solution", "テスタミド", "UNII-ABC123XYZ",
+                "TESTAMID", "Pilot 12;", "4METHYL2HTESTAMIDE2ONE", "4-Methyl-2H-testamid-2-one", "4METHYL2HTESTAMID2ONE",
+                "2H-Testamid-2-one, 4-methyl-", "Testamide, Gallofix"]}]}}
     if "chembl" in url:
         if DRUG.lower() not in str(params).lower():
             return {"molecules": []}
@@ -62,9 +67,9 @@ def fake_get_json(url, params=None, timeout=15, tries=2):
     if not url.endswith("/search"):
         return None
     if params.get("resultType") == "lite":                       # counts
-        m = re.search(r"AND LANG:(\w+)$", q)
+        m = re.search(r"AND \(?((?:LANG:\w+(?: OR )?)+)\)?$", q)
         if m:
-            return {"hitCount": LANG_COUNTS.get(m.group(1), 0)}
+            return {"hitCount": sum(LANG_COUNTS.get(c, 0) for c in re.findall(r"LANG:(\w+)", m.group(1)))}
         m = re.search(r"PUB_YEAR:\[(\d+) TO (\d+)\]", q)
         if m:
             lo = int(m.group(1))
@@ -103,6 +108,18 @@ class FakeLLM:
             qs = re.findall(r"- (q\d+): (.*)", prompt)
             return {k: {"on_topic": "racing" not in t.lower(), "why": "test", "search_terms": ["adverse", "dose"],
                         "keywords": ["adverse", "dose", "nausea", "headache"]} for k, t in qs}
+        if label == "scope: interpret question":
+            return {"interpretation": "Doses given, as reported", "population": "human and animal", "from_year": 1990,
+                    "to_year": None, "study_types": ["not a type"], "outcome": "doses as written plus total mg/day",
+                    "assumptions": ["animal doses count"], "ambiguities": ["per kg or total?"]}
+        if label == "names: sort":
+            out = {}
+            for n, name in re.findall(r"(N\d+) \| (.*)", prompt):
+                cls = ("junk" if "Pilot" in name or ", Gallofix" in name else "related" if "SODIUM" in name
+                       else "chemical" if "-" in name and "TX" not in name else "trade" if name == "Gallofix"
+                       else "code" if name == "TX-101" else "foreign" if not name.isascii() else "generic")
+                out.setdefault(cls, []).append(n)
+            return out
         if label == "scout: fill gaps":
             return [{"terms": "clinical", "name": DRUG, "from_year": 1960, "to_year": 1990, "language": "ger"}]
         if label == "scout: off-target uses":
@@ -133,6 +150,10 @@ class FakeLLM:
                 return [{"question": "q1", "fact": "Well tolerated at 1200 mg daily.", "study_type": "controlled clinical trial",
                          "species": "human", "n": 40, "first_hand": True,
                          "quote": "A previous trial reported that testamide was well tolerated at 1200 mg daily [16]."}]
+            if "in rats" in prompt:
+                return [{"question": "q2", "fact": "Rats received 25 mg/kg daily.", "study_type": "animal study", "species": "animal",
+                         "n": None, "dose_text": "25 mg/kg daily", "first_hand": True,
+                         "quote": "Rats received testamide 25 mg/kg daily for four weeks."}]
             if "healthy volunteers" in prompt:
                 return [{"question": "q2", "fact": "500 µg twice daily.", "study_type": "pharmacokinetic study", "species": "human",
                          "n": 12, "dose_text": "500 µg twice daily", "dose_mg_per_day_min": 1, "dose_mg_per_day_max": 1,
@@ -177,12 +198,44 @@ def test_names():
         assert junk not in names, junk
     ticked = [n["name"] for n in found["names"] if n["tick"]]
     assert "Gallofix" in ticked and "TX-101" not in ticked
+    # layer 1, code: run-together index forms dropped; case and punctuation duplicates merged, readable form kept
+    assert "4METHYL2HTESTAMIDE2ONE" not in names and "4METHYL2HTESTAMID2ONE" not in names
+    assert "4-Methyl-2H-testamid-2-one" in names and "Testamid" in names and "TESTAMID" not in names
+    assert "Pilot 12" in names                      # code can't tell a depositor label from a name: the model does
+    # layer 2, one model request sorts them; junk is unticked (the client can still restore it)
+    llm = FakeLLM()
+    EA.classify_names(llm, DRUG, found["names"])
+    assert [c["label"] for c in llm.calls] == ["names: sort"]
+    by = {n["name"]: n for n in found["names"]}
+    assert by["Pilot 12"]["cls"] == "junk" and not by["Pilot 12"]["tick"]
+    assert by["Testamide, Gallofix"]["cls"] == "junk"
+    assert by["Gallofix"]["cls"] == "trade" and by["Gallofix"]["tick"] and by[DRUG]["cls"] == "typed"
+    assert by["TESTAMIDE SODIUM"]["cls"] == "related" and not by["TESTAMIDE SODIUM"]["tick"]
+    chem = [n for n in found["names"] if n["cls"] == "chemical"]
+    assert len(chem) == 2 and sum(n["representative"] for n in chem) == 1
+    # no model answer: code guesses, nothing is lost
+    found2 = EA.gather_names(DRUG)
+    EA.classify_names(None, DRUG, found2["names"])
+    assert all(n["cls_by"] in ("code", "you", "ChEMBL") for n in found2["names"]) and len(found2["names"]) == len(names)
+
+
+def test_time_windows():
+    assert T.time_window("What doses were given over the last 50 years?", 2026)[:2] == [1976, 2026]
+    assert T.time_window("adverse events in the past two decades", 2026)[:2] == [2006, 2026]
+    assert T.time_window("between 1960 and 1980", 2026)[:2] == [1960, 1980]
+    assert T.time_window("in the 1970s", 2026)[:2] == [1970, 1979]
+    assert T.time_window("since 1990", 2026)[:2] == [1990, 2026]
+    assert T.time_window("What doses were given to 2000 patients?", 2026) is None
+    assert T.time_window("before 2000 mg was given", 2026) is None
+    assert T.time_window("What adverse events have been reported?", 2026) is None
 
 
 def test_languages_and_eras():
     langs = EA.detect_languages([DRUG, "Gallofix"])
     assert [l["name"] for l in langs] == sorted(l["name"] for l in langs)       # alphabetical
-    assert {l["code"] for l in langs} >= {"eng", "ger", "jpn", "fre"}
+    assert {l["code"] for l in langs} >= {"eng", "deu", "jpn", "fra"}
+    german = [l for l in langs if l["name"] == "German"]
+    assert len(german) == 1 and german[0]["records"] == 45            # 'ger' and 'deu' merged into one row
     eras, decades = EA.literature_eras([DRUG])
     assert decades[0][0] == 1960 and eras[0][0] == 1800 and eras[-1][1] == 2100
 
@@ -199,8 +252,7 @@ def run_pipeline():
     llm = FakeLLM()
     qs = EA.check_questions(llm, DRUG, [DRUG], ["What adverse events have been reported?", "What doses have been given?"])
     out = tempfile.mkdtemp()
-    run = Run(DRUG, [DRUG, "Gallofix"], ["eng", "fre", "ger", "jpn"], qs, "dev", {"why": "test"}, out_dir=out, llm=llm,
-              settings={"read_cap": 6, "min_foreign": 3})
+    run = Run(DRUG, [DRUG, "Gallofix"], ["eng", "fre", "ger", "jpn"], qs, "dev", {"why": "test"}, out_dir=out, llm=llm)
     run.run_all()
     return run
 
@@ -210,11 +262,15 @@ def test_pipeline():
     S, summ = run.state, run.summary()
     assert not run.meta["errors"], run.meta["errors"]
     assert "MED:9" not in S["records"]                                   # Korean wasn't chosen
-    assert summ["non_english_before_1995"] == 3
+    assert summ["non_english_before_1995"] == 4                       # includes the 'deu' paper: one German
+    assert S["records"]["MED:10"]["language"] == "deu" and S["records"]["MED:1"]["language"] == "deu"
+    assert len(S["triage"]) == sum(run.names_drug(r) for r in S["records"].values())   # no cap: every paper triaged
     assert S["triage"]["MED:7"]["off_target"] and not S["triage"]["MED:7"]["read_deeper"]
     assert "substrate" in run.meta["off_target"]["words"] and "testamide" not in run.meta["off_target"]["words"]
     assert all(not run.may_read(S["records"][i]) for i in ("MED:1", "MED:2", "MED:3"))
-    assert "MED:1" not in S["read"] and len(S["translation_queue"]) == 3
+    assert "MED:1" not in S["read"] and len(S["translation_queue"]) == 4
+    worth = [i for i in run.to_read_list() if run.may_read(S["records"][i]) and run.source_text(S["records"][i])]
+    assert set(worth) <= set(S["read"])                                # no cap: every relevant paper read
     L = S["ledger"]
     dose = next(f for f in L.values() if f.get("dose", "") and "0.4 g" in f["dose"])
     assert dose["status"] == "challenged" and dose["mgday_ok"] is False
@@ -222,6 +278,14 @@ def test_pipeline():
     assert next(f for f in L.values() if "1200 mg daily" in f["fact"])["secondary"]
     assert next(f for f in L.values() if "µg" in (f.get("dose") or ""))["mgday_ok"] is True
     assert run.meta["fake_quote_test"]["rejected"]
+    rat = next(f for f in L.values() if "Rats" in f["fact"])
+    assert rat["status"] == "verified"                                 # no confirmed scope: people and animals
+    # Library: approving sends nothing; it adds the paper to a request list the client sends themselves
+    if S["outbox"]:
+        rid = S["outbox"][0]["record"]
+        run.approve_request(rid)
+        assert S["outbox"][0]["status"].startswith("APPROVED: ready for you to send")
+        assert S["outbox"][0]["citation"] in run.request_list() and "Why needed" in run.request_list()
     for a in S["briefing"]["answers"].values():
         assert a["confidence"] in ("moderate", "low")                  # only an abstract-read trial: never "high"
     assert os.path.exists(run.path)
@@ -231,6 +295,48 @@ def test_pipeline():
     assert not e.get("refused")
     again = Run.from_state(json.load(open(run.path)), llm=FakeLLM())
     assert again.summary()["facts"] == summ["facts"]
+
+
+def test_time_window_run():
+    llm = FakeLLM()
+    qs = EA.check_questions(llm, DRUG, [DRUG], ["What doses have been given since 2000?"])
+    assert qs[0]["window"][:2] == [2000, T_YEAR]
+    run = Run(DRUG, [DRUG], ["eng"], qs, "dev", {"why": "test"}, out_dir=tempfile.mkdtemp(), llm=llm)
+    run.run_all()
+    S = run.state
+    assert run.window == [2000, T_YEAR]
+    assert all(int(r["year"]) >= 2000 for r in S["records"].values() if "sweep" in r["found_via"][0])
+    assert all(int(S["records"][f["paper"]]["year"]) >= 2000 for f in S["ledger"].values())
+    assert any("since 2000" in g for g in S["briefing"]["answers"]["q1"]["gaps"])     # 2000s/2010s/2020s gaps flagged
+
+
+def test_question_scope():
+    llm = FakeLLM()
+    qs = EA.check_questions(llm, DRUG, [DRUG], ["What doses were given over the last 30 years?", "What doses were given?"])
+    EA.interpret_questions(llm, DRUG, qs)
+    assert qs[0]["scope"]["from_year"] == T_YEAR - 30 and qs[0]["window"][0] == T_YEAR - 30   # code's reading wins
+    assert qs[1]["window"][0] == 1990 and qs[1]["scope"]["years_from"] == "model"
+    assert qs[1]["scope"]["population"] == "human and animal" and qs[1]["scope"]["study_types"] == []
+    assert EA.interpret_question(None, DRUG, "What doses were given to patients?")["population"] == "human"
+    # the client narrows a question to people: animal facts are out of scope, never challenged
+    qs = EA.check_questions(llm, DRUG, [DRUG], ["What adverse events have been reported?", "What doses have been given?"])
+    for q in qs:
+        EA.apply_scope(q, dict(EA.interpret_question(None, DRUG, q["text"]), population="human"))
+    run = Run(DRUG, [DRUG], ["eng"], qs, "dev", {"why": "test"}, out_dir=tempfile.mkdtemp(), llm=llm)
+    run.run_all()
+    rat = next(f for f in run.state["ledger"].values() if "Rats" in f["fact"])
+    assert rat["status"] == "out of scope" and rat["paper"] not in [p for a in run.state["briefing"]["answers"].values()
+                                                                   for p in a["fact_ids"]]
+    assert "population: people only" in run.state["briefing"]["answers"]["q2"]["scope"]
+    assert "Scope you confirmed" in EA.briefing_html(run.state)
+
+
+def test_estimate():
+    langs = [{"code": "eng", "records": 900}, {"code": "deu", "records": 45}, {"code": "jpn", "records": 25}]
+    full = EA.estimate(langs, ["eng", "deu"], 2, "final")
+    capped = EA.estimate(langs, ["eng", "deu"], 2, "final", read_cap=5)
+    assert full["triaged"] == 250 + 45 and capped["read"] == 5 and capped["calls"] < full["calls"]
+    assert EA.estimate(langs, ["eng"], 1, "dev")["minutes"] < full["minutes"]
 
 
 if __name__ == "__main__":

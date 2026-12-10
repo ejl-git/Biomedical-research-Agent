@@ -43,13 +43,27 @@ def test_app_flow():
     at.text_input[0].input(T.DRUG)
     click(at, "Continue")
     assert any("Which names" in s.value for s in at.subheader)
+    assert any(e.label.startswith("Show excluded") for e in at.expander)          # junk set aside, not deleted
+    rows = at.session_state["name_rows"]
+    assert next(n for n in rows if n["name"] == "Pilot 12")["cls"] == "junk"
     click(at, "Continue")
     assert any("Which languages" in s.value for s in at.subheader)
+    cont = [b for b in at.button if b.label == "Continue"][0]
+    assert cont.disabled                                                          # nothing ticked by default
+    assert sum(1 for c in at.session_state["lang_ticks"].values() if c) == 0
+    assert len([l for l in at.session_state["langs"] if l["name"] == "German"]) == 1
+    click(at, "Tick all")
     click(at, "Continue")
     at.text_area[0].input("What adverse events have been reported?\nWho won the racing championship?")
     click(at, "Check my questions")
     assert any("racing" in e.value for e in at.error)
-    click(at, "Continue")
+    assert any("How the agents will read" in m.value for m in at.markdown)
+    assert at.selectbox[0].value == "human and animal"
+    at.selectbox[0].set_value("human").run()                                  # the client narrows it to people
+    click(at, "Confirm and continue")
+    assert at.session_state["questions"][0]["scope"]["population"] == "human"
+    assert "population" in at.session_state["questions"][0]["scope"]["edited"]
+    assert any("Full coverage" in i.value for i in at.info)
     click(at, "Run the agents")
     for _ in range(60):                                  # the run happens in a background thread
         at.run()
@@ -58,6 +72,8 @@ def test_app_flow():
         time.sleep(1)
     assert not at.exception, at.exception
     assert [t.label for t in at.tabs][:6] == ["Briefing", "Evidence", "Library", "Ask", "Run report", "Save"]
+    at.tabs[2].button[0].click().run() if at.tabs[2].button else None        # approve the first library request
+    assert any("never sends anything" in m.value for m in at.markdown)
     at.text_area[0].input("How do I cook french fries?")
     at.button[[b.label for b in at.button].index("Ask")].click().run()
     assert any("Out of scope" in m.value for m in at.markdown)

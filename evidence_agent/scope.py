@@ -1,6 +1,9 @@
 """The scope guard: keeps the service on drugs and compounds and on questions about their evidence. Registries and
 code decide where they can; the model makes one small judgement; the client can override a refusal (it is logged)."""
 import re
+from . import net
+from .text import time_window, STUDY_TYPES
+from .sources import YEAR_NOW
 
 CLINICAL_WORDS = ["adverse", "side effect", "toxic", "safety", "tolerat", "dose", "dosing", "dosage", "regimen",
                   "pharmacokinetic", "plasma", "half-life", "interaction", "patient", "clinical", "trial", "drug",
@@ -74,7 +77,8 @@ Return JSON: {{"drug_ok": true, "kind": "approved drug|investigational drug|natu
 
 def check_questions(llm, drug, names, questions):
     """Is each question about the compound's evidence? Also search terms and passage keywords for each (one request).
-    Returns a list of {"key", "text", "on_topic", "why", "by", "keywords", "search_terms"}."""
+    Returns a list of {"key", "text", "on_topic", "why", "by", "keywords", "search_terms", "window"}; window is
+    the years the question asks about ([from, to, phrase]), read by code from its wording, or None."""
     qs = [q.strip() for q in questions if q.strip()]
     listing = "\n".join(f"- q{i}: {q}" for i, q in enumerate(qs, 1))
     got = llm.json(f"""A client of an evidence-review service asks these questions about {drug} (also known as {", ".join(names[:5])}):
@@ -96,5 +100,94 @@ Return JSON: {{"q1": {{"on_topic": true, "why": "max 12 words", "search_terms": 
         fs, fk = fallback_terms(text, [drug] + list(names))
         out.append({"key": f"q{i}", "text": text, "on_topic": on, "by": by, "why": str(a.get("why") or "")[:120],
                     "search_terms": short_terms(a.get("search_terms"), 6) or fs,
-                    "keywords": [t.lower() for t in short_terms(a.get("keywords"), 12)] or fk})
+                    "keywords": [t.lower() for t in short_terms(a.get("keywords"), 12)] or fk,
+                    "window": time_window(text, YEAR_NOW)})
     return out
+
+
+# ---------- what each question means: stated assumptions the client confirms before the run ----------
+POPULATIONS = {"human": "People only", "animal": "Animals only", "human and animal": "People and animals",
+               "any": "Any (people, animals and lab studies)"}
+ALLOWED_SPECIES = {"human": {"human"}, "animal": {"animal"}, "human and animal": {"human", "animal"},
+                   "any": {"human", "animal", "in vitro"}}
+_HUMAN_Q = re.compile(r"\b(patients?|people|humans?|volunteers?|adults?|children|clinical|men|women|subjects|infants?)\b", re.I)
+_ANIMAL_Q = re.compile(r"\b(animals?|mice|mouse|rats?|dogs?|rabbits?|preclinical|in vivo|murine|rodents?|primates?)\b", re.I)
+
+
+def default_scope(text):
+    """Code's reading of a question, used when the model gives no answer."""
+    w = time_window(text, YEAR_NOW)
+    h, a = bool(_HUMAN_Q.search(text)), bool(_ANIMAL_Q.search(text))
+    pop = "human" if h and not a else "animal" if a and not h else "human and animal"
+    return {"interpretation": text, "population": pop, "from_year": w[0] if w else None, "to_year": w[1] if w else None,
+            "years_from": f"code: '{w[2]}'" if w else None, "study_types": [], "outcome": "", "assumptions": [],
+            "ambiguities": [], "by": "code"}
+
+
+def interpret_question(llm, drug, text):
+    """One small request: how the agents will read this question (population, years, study types, what counts as
+    the outcome), with the assumptions and ambiguities stated, for the client to confirm or edit before the run.
+    A time window written in the question is read by code and always wins over the model's."""
+    base = default_scope(text)
+    got = llm.json(f"""A client asked an evidence-review service this question about {drug}:
+"{text}"
+State how the question should be read, without narrowing it beyond what it says. If it does not say people or
+animals, the population is "human and animal". If it gives no years, from_year and to_year are null.
+Return JSON: {{"interpretation": "the question restated precisely, max 30 words",
+"population": "human|animal|human and animal|any",
+"from_year": null, "to_year": null,
+"study_types": [only if the question limits them, from {STUDY_TYPES}; else []],
+"outcome": "what will count as the answer and in which units, e.g. how doses will be reported; max 25 words",
+"assumptions": ["up to 4 short assumptions you made"],
+"ambiguities": ["up to 3 short points the client may want to clarify"]}}""",
+                   label="scope: interpret question", agent="Scope guard", max_seconds=90) if llm else None
+    got = got if isinstance(got, dict) else {}
+    if not got:
+        return base
+    pop = str(got.get("population") or "").lower().strip()
+    years = [got.get("from_year"), got.get("to_year")]
+    years = [int(y) if isinstance(y, (int, float)) or str(y).isdigit() else None for y in years]
+    out = {"interpretation": str(got.get("interpretation") or text)[:300],
+           "population": pop if pop in POPULATIONS else base["population"],
+           "from_year": base["from_year"] or years[0], "to_year": base["to_year"] or (years[1] or (YEAR_NOW if years[0] else None)),
+           "years_from": base["years_from"] or ("model" if years[0] or years[1] else None),
+           "study_types": [t for t in got.get("study_types") or [] if t in STUDY_TYPES],
+           "outcome": str(got.get("outcome") or "")[:200],
+           "assumptions": short_terms(got.get("assumptions"), 4, 160), "ambiguities": short_terms(got.get("ambiguities"), 3, 160),
+           "by": "model"}
+    if out["from_year"] and not out["to_year"]:
+        out["to_year"] = YEAR_NOW
+    if out["to_year"] and not out["from_year"]:
+        out["from_year"] = 1800
+    return out
+
+
+def interpret_questions(llm, drug, qs, deadline_s=120):
+    """interpret_question for each question, in parallel. Adds q["scope"] and q["window"] to each question dict."""
+    res = net.parallel(lambda q: interpret_question(llm, drug, q["text"]), qs, deadline_s=deadline_s, workers=3)
+    for q, sc in zip(qs, res):
+        apply_scope(q, sc or default_scope(q["text"]))
+    return qs
+
+
+def apply_scope(q, sc):
+    """Store a (possibly client-edited) scope on a question and derive its time window from it."""
+    q["scope"] = sc
+    if sc.get("from_year") or sc.get("to_year"):
+        lo, hi = int(sc.get("from_year") or 1800), int(sc.get("to_year") or YEAR_NOW)
+        q["window"] = [min(lo, hi), max(lo, hi), f"{min(lo, hi)}-{max(lo, hi)}"]
+    else:
+        q["window"] = None
+    return q
+
+
+def scope_text(q):
+    """One line restating the confirmed scope, for prompts and the briefing."""
+    sc = q.get("scope") or {}
+    w = q.get("window")
+    parts = [f"population: {POPULATIONS.get(sc.get('population'), 'People and animals').lower()}",
+             f"years: {w[0]}-{min(w[1], YEAR_NOW)}" if w else "years: all",
+             "study types: " + (", ".join(sc["study_types"]) if sc.get("study_types") else "all")]
+    if sc.get("outcome"):
+        parts.append(f"outcome: {sc['outcome']}")
+    return "; ".join(parts)
