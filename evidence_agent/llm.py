@@ -14,6 +14,10 @@ BUSY = ["429", "RESOURCE_EXHAUSTED", "500", "INTERNAL", "503", "UNAVAILABLE", "5
         "imed out", "imeout", "Connection", "RemoteProtocol"]
 BACKOFF = [8, 20, 40]
 COOLDOWN_S = 600          # a model out of quota is skipped this long, then tried again (never dropped for good)
+# Seconds one request may take. The client sends this to Google as the server's deadline, so a request that runs
+# longer is cut off with 504 DEADLINE_EXCEEDED. Gemma on the free tier often needs 60-180 s for a batch request.
+REQUEST_TIMEOUT_S = {"dev": 90, "final": 300}
+TIME_SCALE = {"dev": 1, "final": 2.5}      # every time limit in the run is stretched by this in Final mode
 
 
 def now():
@@ -33,13 +37,15 @@ def parse_json(text):
 
 
 class LLM:
-    def __init__(self, mode, api_key=None, call_log=None, request_timeout_s=90):
+    def __init__(self, mode, api_key=None, call_log=None, request_timeout_s=None):
         if mode not in MODEL_SETS:
             raise ValueError(f"mode must be one of {list(MODEL_SETS)}")
         from google import genai
         from google.genai import types
         self._types = types
         self.mode = mode
+        self.time_scale = TIME_SCALE.get(mode, 1)
+        request_timeout_s = request_timeout_s or REQUEST_TIMEOUT_S.get(mode, 90)
         self.models = list(MODEL_SETS[mode])
         self.live = list(self.models)
         self.resting = {}                 # model -> time it may be tried again (quota exhausted)
@@ -56,6 +62,7 @@ class LLM:
     def text(self, prompt, label="", agent="", max_seconds=150):
         """One request. Raises RuntimeError if no model answered in time."""
         types = self._types
+        max_seconds = max_seconds * getattr(self, "time_scale", 1)
         deadline = time.time() + max_seconds
         t_start, attempts, last = time.time(), 0, ""
         order = sorted(self.live, key=lambda m: (time.time() < self.resting.get(m, 0), m != self.current))

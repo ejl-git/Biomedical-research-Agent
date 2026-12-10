@@ -221,7 +221,7 @@ Return JSON: {{"interpretation": "the question restated precisely, max 30 words"
 
 def interpret_questions(llm, drug, qs, deadline_s=120):
     """interpret_question for each question, in parallel. Adds q["scope"] and q["window"] to each question dict."""
-    res = net.parallel(lambda q: interpret_question(llm, drug, q["text"]), qs, deadline_s=deadline_s, workers=3)
+    res = net.parallel(lambda q: interpret_question(llm, drug, q["text"]), qs, deadline_s=deadline_s * getattr(llm, "time_scale", 1), workers=3)
     for q, sc in zip(qs, res):
         apply_scope(q, sc or default_scope(q["text"]))
     return qs

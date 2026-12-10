@@ -166,6 +166,8 @@ def classify_names(llm, drug, entries, batch=150, deadline_s=120):
     The model only labels names it was given; code keeps every name, so the client can restore any. Adds "cls",
     "cls_by", sets "tick" from the class, and marks one representative among the chemical names."""
     rest = [e for e in entries if e.get("kind") != "typed"]
+    if getattr(llm, "time_scale", 1) > 1:
+        batch = min(batch, 60)                 # a slower model (Final mode): smaller requests
     chunks = [rest[i:i + batch] for i in range(0, len(rest), batch)]
 
     def one(chunk):
@@ -189,7 +191,7 @@ Return JSON with only the N labels: {{"generic": [], "trade": [], "foreign": [],
 "code": [], "related": [], "junk": []}}""", label="names: sort", agent="Planner")
         return got if isinstance(got, dict) else None
 
-    answers = net.parallel(one, chunks, deadline_s=deadline_s, workers=2) if (llm and chunks) else [None] * len(chunks)
+    answers = net.parallel(one, chunks, deadline_s=deadline_s * getattr(llm, "time_scale", 1), workers=2) if (llm and chunks) else [None] * len(chunks)
     for chunk, got in zip(chunks, answers):
         labels = {}
         for cls, ids in (got or {}).items():
