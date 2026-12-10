@@ -19,8 +19,11 @@ LANG_COUNTS = {"eng": 900, "ger": 40, "deu": 5, "jpn": 25, "fre": 12}
 
 def record(i, year, lang, title, abstract, **kw):
     return {"source": "MED", "id": str(i), "pubYear": year, "language": lang, "title": title, "abstractText": abstract,
-            "authorString": "Doe J.", "journalInfo": {"journal": {"title": "J Test"}}, "citedByCount": kw.get("cited", 0),
-            "pubTypeList": {"pubType": kw.get("types", ["Journal Article"])}, "pmid": str(i), "doi": f"10.1/{i}"}
+            "authorString": "Doe J.", "citedByCount": kw.get("cited", 0),
+            "pubTypeList": {"pubType": kw.get("types", ["Journal Article"])}, "pmid": str(i), "doi": f"10.1/{i}",
+            "pageInfo": "101-9", "journalInfo": {"volume": "12", "issue": "3", "journal": {"title": "J Test", "issn": "1234-5678"}},
+            "authorList": {"author": [{"fullName": "Doe J", "authorAffiliationDetailsList": {"authorAffiliation": [
+                {"affiliation": "Dept of Tests, Example University. j.doe@example.org."}]}}]} if kw.get("email") else {}}
 
 
 PAPERS = [
@@ -38,7 +41,7 @@ PAPERS = [
     record(7, 2019, "eng", "Testamide as a fluorogenic assay substrate for enzyme activity",
            "Testamide substrate fluorescence assay in vitro."),
     record(8, 2023, "eng", "Testamide for a new indication: phase II trial",
-           "Forty adults received testamide 1200 mg per day. Headache was the most common adverse event."),
+           "Forty adults received testamide 1200 mg per day. Headache was the most common adverse event.", email=True),
     record(9, 1979, "kor", "[Testamide in Korea]", "Korean study."),        # a language the client won't choose
     record(11, 2005, "eng", "Testamide dosing in rats", "Rats received testamide 25 mg/kg daily for four weeks."),
     record(10, 1972, "deu", "[Testamide in der Praxis]", "Testamide bei 20 Patienten."),   # German under its other code
@@ -280,12 +283,24 @@ def test_pipeline():
     assert run.meta["fake_quote_test"]["rejected"]
     rat = next(f for f in L.values() if "Rats" in f["fact"])
     assert rat["status"] == "verified"                                 # no confirmed scope: people and animals
-    # Library: approving sends nothing; it adds the paper to a request list the client sends themselves
-    if S["outbox"]:
-        rid = S["outbox"][0]["record"]
-        run.approve_request(rid)
-        assert S["outbox"][0]["status"].startswith("APPROVED: ready for you to send")
-        assert S["outbox"][0]["citation"] in run.request_list() and "Why needed" in run.request_list()
+    # Library: the real routes for each paper; nothing is sent; the client marks what they requested
+    assert all(o["status"] == "NEEDED" for o in S["outbox"])
+    r = run.routes("MED:8")
+    assert r["publisher"] == "https://doi.org/10.1/8" and r["library"] is None
+    assert r["author"]["to"] == "j.doe@example.org" and r["author"]["mailto"].startswith("mailto:j.doe@example.org?subject=")
+    assert "ISSN: 1234-5678" in r["ill"] and "Pages: 101-9" in r["ill"] and "PMID: 8" in r["ill"]
+    run.settings["resolver_url"] = "https://resolver.example.edu/openurl"
+    u = run.routes("MED:8")["library"]
+    assert u.startswith("https://resolver.example.edu/openurl?url_ver=Z39.88-2004") and "rft_id=info%3Adoi%2F10.1%2F8" in u
+    assert "rft.spage=101" in u and "rft.issn=1234-5678" in u
+    csv_text = run.ill_csv()
+    assert csv_text.splitlines()[0].startswith("Article title,Authors,Journal,ISSN") and len(csv_text.splitlines()) == len(S["outbox"]) + 1
+    run.mark_requested("MED:8", "author")
+    assert next(o for o in S["outbox"] if o["record"] == "MED:8")["status"] == "REQUESTED via e-mail to the author"
+    try:
+        run.order_copy("MED:8"); raise AssertionError("order_copy must not do anything yet")
+    except NotImplementedError:
+        pass
     for a in S["briefing"]["answers"].values():
         assert a["confidence"] in ("moderate", "low")                  # only an abstract-read trial: never "high"
     assert os.path.exists(run.path)
@@ -308,6 +323,24 @@ def test_time_window_run():
     assert all(int(r["year"]) >= 2000 for r in S["records"].values() if "sweep" in r["found_via"][0])
     assert all(int(S["records"][f["paper"]]["year"]) >= 2000 for f in S["ledger"].values())
     assert any("since 2000" in g for g in S["briefing"]["answers"]["q1"]["gaps"])     # 2000s/2010s/2020s gaps flagged
+
+
+def test_confidence_hierarchy():
+    llm = FakeLLM()
+    qs = EA.check_questions(llm, DRUG, [DRUG], ["What doses were given to animals?"])
+    EA.Planner.confirm(qs[0], population="animal")
+    run = Run(DRUG, [DRUG], ["eng"], qs, "dev", {"why": "t"}, out_dir=tempfile.mkdtemp(), llm=llm)
+    S = run.state
+    for i in (1, 2):
+        S["records"][f"P{i}"] = {"id": f"P{i}", "year": "2000", "title": "t", "language": "eng"}
+    fact = lambda p, **kw: dict({"paper": p, "question": "q1", "status": "verified", "species": "animal", "secondary": False,
+                                 "study_type": "animal study", "controlled": True, "read_from": "full text", "n": 40}, **kw)
+    assert run.confidence("high", [fact("P1")], "q1") == "high"                         # controlled, n>=20, animals in scope
+    assert run.confidence("high", [fact("P1", controlled=False), fact("P2", controlled=False)], "q1") == "moderate"
+    assert run.confidence("high", [fact("P1", controlled=False)], "q1") == "low"        # one paper, no controlled study
+    assert run.confidence("high", [fact("P1", species="human")], "q1") == "low"         # people are out of this scope
+    assert run.confidence("high", [fact("P1", study_type="case report or series", controlled=False),
+                                   fact("P2", study_type="case report or series", controlled=False)], "q1") == "low"
 
 
 def test_question_scope():

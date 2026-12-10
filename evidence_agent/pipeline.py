@@ -8,6 +8,9 @@ import re
 import json
 import time
 import threading
+import csv
+import io
+import urllib.parse
 
 from . import net
 from .llm import LLM, now
@@ -27,7 +30,10 @@ STAGE_LABELS = {"scout": "Scout: searching every era and language", "triage": "T
 DEFAULTS = {"triage_cap": None, "triage_batch": 10, "min_foreign": 8, "read_cap": None, "page_size": 25,
             "passage_chars": 3500, "overlap_threshold": 0.70, "min_n_for_high": 20, "enrich_max": 30,
             "model_workers": 2, "contact_email": "", "max_language_queries": 12, "sceptic_batch": 40,
-            "brief_max_facts": 60}
+            "brief_max_facts": 60, "resolver_url": "", "spend_limit_per_paper": 0.0}
+# Status of a paper with no free copy: NEEDED -> REQUESTED (the client marks it, saying how) -> RECEIVED (PDF uploaded)
+ROUTES = {"publisher": "publisher site (pay per view or subscription)", "library": "library link resolver",
+          "ill": "interlibrary loan / document delivery", "author": "e-mail to the author", "other": "other"}
 SECONDS_PER_CALL = {"dev": 4, "final": 20}       # rough, for the estimate shown before a run
 HUMAN_WORDS = ["patients", "patient", "volunteers", "subjects", "women", "men", "clinical", "children", "healthy"]
 ISSUES = {"duplicate_of": "major", "conflicts_with": "major", "animal_not_human": "major", "per_kg_vs_total": "major",
@@ -477,36 +483,113 @@ priority high = likely contains data answering a question within its confirmed s
                 entry["translation"] = "queued"
             elif not rec.get("text") and not any(o["record"] == rec["id"] for o in self.state["outbox"]):
                 self.state["outbox"].append({"record": rec["id"], "citation": citation(rec), "reason": t.get("why"),
-                                             "priority": t.get("priority"), "status": "AWAITING YOUR APPROVAL"})
+                                             "priority": t.get("priority"), "status": "NEEDED"})
                 n_req += 1
             self.state["library"][rec["id"]] = entry
-        self.progress("Librarian", f"{n_free} full texts fetched, {n_req} library requests drafted (awaiting your "
-                                   f"approval), {n_tr} non-English papers queued for expert translation")
+        self.progress("Librarian", f"{n_free} full texts fetched, {n_req} papers with no free copy (see how to get "
+                                   f"them in the Library tab), {n_tr} non-English papers queued for expert translation")
 
-    def approve_request(self, record_id, approve=True):
+    # ---------- how to get a paper with no free copy: the real routes; the client chooses and sends ----------
+    def routes(self, record_id):
+        """The ways this paper can actually be obtained, ready to use. Nothing is sent from here.
+        publisher: the DOI link (the publisher's page shows subscription access or a pay-per-view price);
+        library:   an OpenURL for the client's library link resolver, if its base URL is set (settings resolver_url);
+        ill:       the fields interlibrary-loan and document-delivery forms ask for (e.g. the British Library's
+                   or Subito's): article title, authors, journal, ISSN, year, volume, issue, pages, DOI, PMID;
+        author:    a draft e-mail to an author whose address is printed in the paper's record."""
+        r = self.state["records"][record_id]
+        out = {"publisher": f"https://doi.org/{r['doi']}" if r.get("doi") else None,
+               "pubmed": f"https://pubmed.ncbi.nlm.nih.gov/{r['pmid']}/" if r.get("pmid") else None,
+               "library": self.openurl(r) if self.settings.get("resolver_url") else None,
+               "ill": self.ill_text([record_id]), "author": None}
+        if r.get("emails"):
+            a = r["emails"][0]
+            subject = f"Request for a copy of your article: {r.get('title', '')[:150]}"
+            body = (f"Dear {a['name'] or 'Dr'},\n\nI am reviewing the published evidence on {self.drug} and would be "
+                    f"grateful for a copy of your article for private research use:\n\n{citation(r)}\n\n"
+                    "Thank you very much.\n\nKind regards,\n")
+            out["author"] = {"to": a["email"], "name": a["name"], "subject": subject, "body": body,
+                             "mailto": f"mailto:{a['email']}?" + urllib.parse.urlencode({"subject": subject, "body": body},
+                                                                                       quote_via=urllib.parse.quote)}
+        return out
+
+    def openurl(self, r):
+        """OpenURL 1.0 (Z39.88-2004) link to the client's library resolver: it shows the library's own access to the
+        article, or its document-request form already filled in."""
+        spage = str(r.get("pages") or "").split("-")[0]
+        kv = {"url_ver": "Z39.88-2004", "ctx_ver": "Z39.88-2004", "rft_val_fmt": "info:ofi/fmt:kev:mtx:journal",
+              "rft.genre": "article", "rft.atitle": r.get("title"), "rft.jtitle": r.get("journal"), "rft.date": r.get("year"),
+              "rft.volume": r.get("volume"), "rft.issue": r.get("issue"), "rft.spage": spage, "rft.pages": r.get("pages"),
+              "rft.issn": r.get("issn"), "rft.au": (r.get("authors") or "").split(",")[0]}
+        pairs = [(k, v) for k, v in kv.items() if v]
+        pairs += [("rft_id", f"info:doi/{r['doi']}")] if r.get("doi") else []
+        pairs += [("rft_id", f"info:pmid/{r['pmid']}")] if r.get("pmid") else []
+        base = self.settings["resolver_url"]
+        return base + ("&" if "?" in base else "?") + urllib.parse.urlencode(pairs)
+
+    ILL_FIELDS = ["Article title", "Authors", "Journal", "ISSN", "Year", "Volume", "Issue", "Pages", "DOI", "PMID",
+                  "Language", "Why needed", "Status"]
+
+    def ill_rows(self, ids=None):
+        """One row per paper with the fields document-delivery forms ask for (for a CSV or a bulk order)."""
+        S = self.state
+        items = [o for o in S["outbox"] if (o["record"] in ids if ids else o["status"].startswith(("NEEDED", "REQUESTED")))]
+        rows = []
+        for o in items:
+            r = S["records"][o["record"]]
+            rows.append(dict(zip(self.ILL_FIELDS, [r.get("title"), r.get("authors"), r.get("journal"), r.get("issn"),
+                                                   r.get("year"), r.get("volume"), r.get("issue"), r.get("pages"),
+                                                   r.get("doi"), r.get("pmid"), lang_name(r.get("language")),
+                                                   o.get("reason"), o["status"]])))
+        return rows
+
+    def ill_csv(self, ids=None):
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=self.ILL_FIELDS)
+        w.writeheader()
+        w.writerows(self.ill_rows(ids))
+        return buf.getvalue()
+
+    def ill_text(self, ids=None):
+        """The same fields as text, to paste into a library's request form or e-mail."""
+        out = []
+        for k, row in enumerate(self.ill_rows(ids), 1):
+            out.append(f"{k}. " + "\n   ".join(f"{f}: {row[f]}" for f in self.ILL_FIELDS[:-1] if row.get(f)))
+        return "\n\n".join(out)
+
+    def mark_requested(self, record_id, route="other", note=""):
+        """The client says they have requested the paper (and how). Nothing is sent by the app."""
         for o in self.state["outbox"]:
             if o["record"] == record_id:
-                o["status"] = "APPROVED: ready for you to send to your library" if approve else "DECLINED"
-                o["decided"] = now()
-        self.log("Librarian", "request " + ("approved" if approve else "declined"), record_id)
+                o["status"] = f"REQUESTED via {ROUTES.get(route, route)}" + (f" ({note})" if note else "")
+                o["requested"], o["route"] = now(), route
+        self.log("Librarian", "client marked as requested", {"record": record_id, "route": route})
         self.save()
 
-    def request_list(self, only_approved=True):
-        """Plain-text interlibrary-loan request for the approved papers, for the client to send through their own
-        library. The app never sends anything itself."""
-        S, out = self.state, []
-        items = [o for o in S["outbox"] if o["status"].startswith("APPROVED") or not only_approved and o["status"].startswith("AWAITING")]
-        for k, o in enumerate(items, 1):
-            r = S["records"][o["record"]]
-            ids = " | ".join(x for x in (f"DOI: {r['doi']}" if r.get("doi") else "", f"PMID: {r['pmid']}" if r.get("pmid") else "",
-                                         f"PMCID: {r['pmcid']}" if r.get("pmcid") else "", f"ISSN: {r['issn']}" if r.get("issn") else "") if x)
-            qs = "; ".join(self.questions[q]["text"] for q in S["triage"].get(o["record"], {}).get("relevant_to", []) if q in self.questions)
-            out.append(f"{k}. {o['citation']}\n   {ids or 'no identifiers'}\n   Why needed: {o.get('reason') or '-'}"
-                       + (f"\n   For the question: {qs}" if qs else ""))
-        if not out:
-            return ""
-        return (f"Interlibrary loan / document supply request: {len(out)} article(s)\nCompound under review: {self.drug}\n"
-                f"Prepared {now()[:10]} by the Evidence Agent. Please supply a PDF copy of each article below.\n\n" + "\n\n".join(out))
+    def mark_not_needed(self, record_id):
+        for o in self.state["outbox"]:
+            if o["record"] == record_id:
+                o["status"], o["decided"] = "NOT NEEDED", now()
+        self.log("Librarian", "client marked as not needed", record_id)
+        self.save()
+
+    def approve_request(self, record_id, approve=True):
+        """Older name, kept for saved notebooks: approve = mark requested through the library; decline = not needed."""
+        return self.mark_requested(record_id, "ill") if approve else self.mark_not_needed(record_id)
+
+    def request_list(self, only_approved=False):
+        """Text request list (see ill_text) for the papers still needed or requested."""
+        return self.ill_text()
+
+    def order_copy(self, record_id, price=None, approved_by=None):
+        """PLUG-IN POINT for deployment: order a copy through a commercial document-delivery service (for example a
+        publisher's pay-per-view API, or a supplier such as Reprints Desk or the British Library's On Demand
+        service, under the client's own account and licence). Rules to keep when it is wired in:
+          - a price at or below settings["spend_limit_per_paper"] may be ordered without asking;
+          - above it, only with a named person's approval (approved_by), which is saved with the run;
+          - the order, price and approver are logged, and the paper's status becomes "REQUESTED via ...".
+        Not connected in this version: the client uses routes() and marks the paper requested themselves."""
+        raise NotImplementedError("No document-delivery service is connected. Use routes() and mark_requested().")
 
     def add_document(self, record_id, pdf_bytes, expert_translation=False, reread=True):
         """A copy arrived (library loan or expert translation): read its text in, and re-read the paper."""
@@ -542,7 +625,8 @@ PAPER: {rec['title']} ({rec['year']})
 {self.source_text(rec)[:self.settings['passage_chars']]}
 Return a JSON list (max 5 facts):
 [{{"question": one of {keys}, "fact": "one sentence", "study_type": one of {STUDY_TYPES},
-  "species": "human|animal|in vitro", "population": "...", "n": integer or null,
+  "species": "human|animal|in vitro", "population": "...", "n": number of people, animals or samples studied, or null,
+  "controlled": true if the study compared against a control, placebo or comparison group, else false,
   "route": "... or null", "dose_text": "the dose exactly as written, or null",
   "dose_mg_per_day_min": lowest total mg per day (convert g or µg to mg), or null if unclear, single-dose, per kg or not a mass unit (IU, units, mL),
   "dose_mg_per_day_max": highest total mg per day (same as min if one dose level),
@@ -562,6 +646,7 @@ Return a JSON list (max 5 facts):
                     "study_type": st if st in STUDY_TYPES else "other",
                     "species": str(f.get("species") or "").lower() or None, "population": f.get("population"),
                     "n": int(n_sub) if n_sub and n_sub == int(n_sub) else None, "route": f.get("route"),
+                    "controlled": f.get("controlled") is True or st in CONTROLLED,
                     "dose": f.get("dose_text"), "dose_mg_per_day": to_num(f.get("dose_mg_per_day_min")),
                     "dose_mg_per_day_max": to_num(f.get("dose_mg_per_day_max")) or to_num(f.get("dose_mg_per_day_min")),
                     "first_hand": f.get("first_hand") is not False, "quote": f.get("quote"),
@@ -683,36 +768,44 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
                                  f"({n_issues} issues raised by the Sceptic agent); planted fake quote scored {best:.0%}")
 
     # ---------- 6. Briefing ----------
+    def evidence_level(self, f):
+        """A general evidence hierarchy, the same for every population: 4 controlled study, 3 uncontrolled study
+        (clinical, pharmacokinetic, observational, animal or lab study without a control group), 2 case report or
+        series, 1 review, second-hand or other."""
+        if f.get("secondary") or f["study_type"] in ("review", "other"):
+            return 1
+        if f["study_type"] == "case report or series":
+            return 2
+        return 4 if f.get("controlled") or f["study_type"] in CONTROLLED else 3
+
     def confidence(self, model_conf, facts, key=None):
-        """Rules in code, adapted to the population the client confirmed for the question.
-        People in scope: 'high' needs a verified, first-hand, controlled human study read beyond the abstract with at
-        least min_n_for_high participants; only small or unsized human studies -> 'low'.
-        Animals only: 'high' needs first-hand verified animal studies from at least two papers read beyond the abstract.
-        Always: evidence from a single paper is 'low'; no verified first-hand fact in scope -> 'low'."""
+        """Confidence from rules in code, applied to whatever population the client confirmed for the question
+        (people, animals, both or any). Only verified, first-hand facts inside that scope count.
+        - 'high' needs a controlled study (level 4) read beyond the abstract with at least min_n_for_high
+          participants (people, animals or samples, whichever the study used);
+        - no such study: at most 'moderate';
+        - evidence from a single paper, or only case reports and reviews (level 2 or below), or only studies
+          below the size threshold: 'low'."""
         conf = model_conf if model_conf in ("high", "moderate", "low") else "low"
-        allowed = self.allowed_species(key) if key in self.questions else {"human"}
+        allowed = self.allowed_species(key) if key in self.questions else {"human", "animal"}
         good = [f for f in facts if f["status"] == "verified" and not f.get("secondary")
                 and (f.get("species") or "human") in allowed]
         if not good:
             return "low"
         n_min = self.settings["min_n_for_high"]
-        human = [f for f in good if f.get("species") in ("human", None)]
-        animal = [f for f in good if f.get("species") == "animal"]
-        strong_h = [f for f in human if f["study_type"] in CONTROLLED and f["read_from"] != "abstract only" and (f.get("n") or 0) >= n_min]
-        strong_a = {f["paper"] for f in animal if f["read_from"] != "abstract only"}
-        strong = bool(strong_h) or ("human" not in allowed and len(strong_a) >= 2)
+        strong = [f for f in good if self.evidence_level(f) == 4 and f["read_from"] != "abstract only" and (f.get("n") or 0) >= n_min]
         if conf == "high" and not strong:
             conf = "moderate"
-        if conf != "low" and len({f["paper"] for f in good}) < 2 and not strong_h:
-            conf = "low"
-        if conf != "low" and allowed == {"human"} and all((f.get("n") or 0) < n_min for f in human):
+        if conf != "low" and not strong and (len({f["paper"] for f in good}) < 2
+                                             or max(self.evidence_level(f) for f in good) <= 2
+                                             or all((f.get("n") or 0) < n_min for f in good)):
             conf = "low"
         return conf
 
     def gaps(self, key):
         S = self.state
         tq = [t for t in S["translation_queue"] if t["status"].startswith("QUEUED") and (key in t["questions"] or not t["questions"])]
-        req = [o for o in S["outbox"] if o["status"].startswith(("AWAITING", "APPROVED")) and key in S["triage"].get(o["record"], {}).get("relevant_to", [])]
+        req = [o for o in S["outbox"] if o["status"].startswith(("NEEDED", "REQUESTED")) and key in S["triage"].get(o["record"], {}).get("relevant_to", [])]
         unread = [i for i, t in S["triage"].items() if key in t.get("relevant_to", []) and t.get("priority") == "high"
                   and i not in S["read"] and self.may_read(S["records"][i])]
         out = []
@@ -733,7 +826,7 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
             out.append(f"{len(tq)} relevant non-English paper(s) awaiting expert translation (" +
                        ", ".join(f"{S['records'][t['record']]['year']} {t['language']}" for t in tq[:4]) + ")")
         if req:
-            out.append(f"{len(req)} library request(s) not yet received")
+            out.append(f"{len(req)} paper(s) with no free copy not yet received (Library tab: how to get them)")
         if unread:
             out.append(f"{len(unread)} high-priority paper(s) not read yet")
         return out
@@ -946,7 +1039,7 @@ Return JSON: {{"in_scope": true, "why": "max 15 words", "keywords": [up to 6 wor
                 "read": len(S["read"]), "facts": len(S["ledger"]),
                 **{s: sum(f["status"] == s for f in S["ledger"].values()) for s in ("verified", "challenged", "rejected")},
                 "out_of_scope": sum(f["status"] == "out of scope" for f in S["ledger"].values()),
-                "library_requests": len(S["outbox"]), "approved": sum(o["status"].startswith("APPROVED") for o in S["outbox"]),
+                "library_requests": len(S["outbox"]), "requested": sum(o["status"].startswith("REQUESTED") for o in S["outbox"]),
                 "translation_queue": len(S["translation_queue"]), "model_calls": len(S["calls"]),
                 "models_used": sorted({c["model"] for c in S["calls"] if c["ok"]}),
                 "minutes": round(sum((S["meta"].get("stage_seconds") or {}).values()) / 60, 1),

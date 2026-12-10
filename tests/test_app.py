@@ -72,8 +72,11 @@ def test_app_flow():
         time.sleep(1)
     assert not at.exception, at.exception
     assert [t.label for t in at.tabs][:6] == ["Briefing", "Evidence", "Library", "Ask", "Run report", "Save"]
-    at.tabs[2].button[0].click().run() if at.tabs[2].button else None        # approve the first library request
-    assert any("never sends anything" in m.value for m in at.markdown)
+    assert any("never sends or buys anything" in m.value for m in at.markdown)
+    marks = [b for b in at.button if b.label == "Mark as requested"]
+    if marks:
+        marks[0].click().run()
+        assert any(o["status"].startswith("REQUESTED") for o in at.session_state["run"].state["outbox"])
     at.text_area[0].input("How do I cook french fries?")
     at.button[[b.label for b in at.button].index("Ask")].click().run()
     assert any("Out of scope" in m.value for m in at.markdown)

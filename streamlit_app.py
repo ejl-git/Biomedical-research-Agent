@@ -5,6 +5,7 @@ results (briefing, evidence, library, ask). Nothing runs before the mode is chos
 Secrets (Streamlit Cloud: App settings -> Secrets):
   GOOGLE_API_KEY = "..."      required (both modes)
   CONTACT_EMAIL = "..."       optional, sent to Unpaywall when looking for free full texts
+  LIBRARY_RESOLVER_URL = "..." optional, your library's OpenURL link resolver (for "Find it at my library" links)
 """
 import os
 import json
@@ -15,7 +16,7 @@ import html as _h
 import streamlit as st
 
 st.set_page_config(page_title="Evidence Agent", page_icon="💊", layout="wide")
-for k in ("GOOGLE_API_KEY", "CONTACT_EMAIL"):
+for k in ("GOOGLE_API_KEY", "CONTACT_EMAIL", "LIBRARY_RESOLVER_URL"):
     try:
         if k in st.secrets and not os.environ.get(k):
             os.environ[k] = str(st.secrets[k])
@@ -91,7 +92,7 @@ if ss.get("llm_mode") != ss["mode"]:
         ss["run"].llm = EA.LLM(ss["mode"], call_log=ss["run"].state["calls"])
         ss["run"].mode = ss["run"].state["meta"]["mode"] = ss["mode"]
 LLM = ss["llm"]
-SETUP_KEYS = ("compound", "found", "scope", "name_rows", "names_ver", "names", "langs", "lang_ticks", "langs_ver",
+SETUP_KEYS = ("compound", "found", "scope", "planner", "name_rows", "names_ver", "names", "langs", "lang_ticks", "langs_ver",
               "languages", "qtext",
               "qcheck", "questions", "run", "worker", "last")
 
@@ -128,10 +129,10 @@ def step_compound():
             except Exception as e:
                 st.error(f"That file can't be loaded: {e}")
     if go and name.strip():
-        with st.spinner("Looking the compound up in PubChem and ChEMBL…"):
-            found = EA.gather_names(name.strip())
-            scope = EA.check_compound(LLM, name.strip(), found["pubchem_found"], found["chembl"])
-        ss.update(compound=name.strip(), found=found, scope=scope)
+        with st.spinner("Planner: looking the compound up in PubChem and ChEMBL…"):
+            planner = EA.Planner(LLM, name.strip())
+            scope = planner.check_compound()
+        ss.update(compound=planner.compound, found=planner.found, scope=scope, planner=planner)
         st.rerun()
 
 
@@ -176,8 +177,8 @@ def step_names():
     step_bar(2)
     st.success(f"**{ss['compound']}**: {ss['scope']['why']}." + (" (Scope guard overridden.)" if ss["scope"].get("overridden") else ""))
     if "name_rows" not in ss:
-        with st.spinner(f"Sorting {len(found['names'])} registry names (one model request)…"):
-            ss["name_rows"] = EA.classify_names(LLM, ss["compound"], [dict(n) for n in found["names"]])
+        with st.spinner(f"Planner: sorting {len(found['names'])} registry names (one model request)…"):
+            ss["name_rows"] = [dict(n) for n in ss["planner"].names()]
         ss["names_ver"] = time.time_ns()           # a fresh widget key per compound, so old ticks never carry over
     rows = ss["name_rows"]
     st.subheader("Which names should the agents search for?")
@@ -245,8 +246,8 @@ def step_languages():
     hero(f"Evidence Agent: {ss['compound']}", "Choose the languages to cover.", [f"Mode: {MODE_NAME}", f"{len(ss['names'])} names"])
     step_bar(3)
     if "langs" not in ss:
-        with st.spinner("Finding which languages this compound's literature is written in (Europe PMC)…"):
-            ss["langs"] = EA.detect_languages(ss["names"])
+        with st.spinner("Planner: finding which languages this compound's literature is written in (Europe PMC)…"):
+            ss["langs"] = EA.Planner.languages(ss["names"])
         ss["lang_ticks"], ss["langs_ver"] = {l["code"]: False for l in ss["langs"]}, time.time_ns()
     st.subheader("Which languages should the agents cover?")
     st.caption("Found in Europe PMC for the names you chose, in alphabetical order. None are ticked: choose the ones you "
@@ -298,9 +299,8 @@ def step_questions():
         if not qs:
             st.warning("Write at least one question.")
         else:
-            with st.spinner("Checking the questions and working out how to read each one…"):
-                qc = EA.check_questions(LLM, ss["compound"], ss["names"], qs)
-                EA.interpret_questions(LLM, ss["compound"], qc)      # one small request per question, in parallel
+            with st.spinner("Planner: checking the questions and working out how to read each one…"):
+                qc = ss["planner"].questions(ss["names"], qs)        # one small request per question, in parallel
                 ss["qcheck"], ss["qtext"], ss["qcheck_ver"] = qc, text, time.time_ns()
             st.rerun()
     if c2.button("Back", width="stretch"):
@@ -339,16 +339,14 @@ def step_questions():
                                      key=f"y1_{q['key']}_{v}", disabled=not limit)
                 outcome = st.text_input("What counts as the answer (e.g. units)", value=sc.get("outcome") or "",
                                         key=f"oc_{q['key']}_{v}")
-                edits[q["key"]] = dict(sc, population=pop, study_types=sts, outcome=outcome,
-                                       from_year=int(y0) if limit else None, to_year=int(y1) if limit else None,
-                                       confirmed_by_client=True)
+                edits[q["key"]] = dict(population=pop, study_types=sts, outcome=outcome,
+                                       from_year=int(y0) if limit else None, to_year=int(y1) if limit else None)
         if keep:
             st.success(f"{len(keep)} question(s) ready.")
             if st.button("Confirm and continue", type="primary"):
                 for q in keep:
-                    changed = {k for k in ("population", "study_types", "outcome", "from_year", "to_year")
-                               if edits[q["key"]].get(k) != q["scope"].get(k)}
-                    EA.apply_scope(q, dict(edits[q["key"]], edited=sorted(changed)))
+                    e = edits[q["key"]]
+                    EA.Planner.confirm(q, **{k: e[k] for k in ("population", "study_types", "outcome", "from_year", "to_year")})
                 ss["questions"] = keep
                 st.rerun()
 
@@ -408,6 +406,87 @@ def show_progress(run):
 
 
 # =====================================================================================================================
+# Library: how to get each paper with no free copy (the client chooses a route and sends; the app sends nothing)
+# =====================================================================================================================
+def library_tab(run):
+    S = run.state
+    run.settings["resolver_url"] = ss.get("resolver_url") or os.environ.get("LIBRARY_RESOLVER_URL", "")
+    st.markdown("**Papers with no free copy.** For each one, choose how to get it: the links and texts below are the "
+                "real routes (publisher, your library, interlibrary loan / document delivery, or the author). "
+                "**The app never sends or buys anything.** When you have asked for a paper, mark it as requested; "
+                "when the PDF arrives, upload it at the bottom of this tab and the agents read and check it.")
+    with st.expander("Your library's link resolver (optional)"):
+        st.caption("Most university and company libraries have an OpenURL link resolver (e.g. SFX, Alma, 360 Link). "
+                   "Paste its base URL to get a 'Find it at my library' link for each paper. Ask your library, or "
+                   "set LIBRARY_RESOLVER_URL in the app's secrets.")
+        url = st.text_input("Resolver base URL", value=run.settings["resolver_url"], placeholder="https://…/openurl")
+        if url != run.settings["resolver_url"]:
+            ss["resolver_url"] = run.settings["resolver_url"] = url.strip()
+    todo = [o for o in S["outbox"] if o["status"].startswith(("NEEDED", "REQUESTED"))]
+    if todo:
+        c1, c2 = st.columns(2)
+        c1.download_button("Download all as a CSV (bulk document-delivery order)", run.ill_csv(),
+                           file_name=f"{EA.run_name(run.drug)}_document_requests.csv", mime="text/csv", width="stretch")
+        c2.download_button("Download all as text (to paste into a request form)", run.ill_text(),
+                           file_name=f"{EA.run_name(run.drug)}_document_requests.txt", mime="text/plain", width="stretch")
+    for o in S["outbox"]:
+        rid, rec = o["record"], S["records"][o["record"]]
+        head = f"{rec.get('year', '')} · {rec.get('title', '')[:110]}  ({o['status']})"
+        with st.expander(head, expanded=False):
+            st.caption(o["citation"])
+            st.caption(f"Why it's needed: {o.get('reason') or '-'}")
+            r = run.routes(rid)
+            st.markdown("**How to get it**")
+            links = []
+            if r["publisher"]:
+                links.append(f"1. **Publisher:** [{r['publisher']}]({r['publisher']}) shows whether you already have "
+                             "access, or the price to buy this article (pay per view).")
+            else:
+                links.append("1. **Publisher:** no DOI in the record" + (f"; see [PubMed]({r['pubmed']})" if r["pubmed"] else "") + ".")
+            links.append(f"2. **Your library:** [Find it at my library]({r['library']})" if r["library"]
+                         else "2. **Your library:** set your library's link resolver above to get a direct link.")
+            links.append("3. **Interlibrary loan / document delivery** (e.g. your library, the British Library, Subito): "
+                         "the fields their forms ask for are below, or use the CSV above for several papers.")
+            if r["author"]:
+                links.append(f"4. **Author:** [draft an e-mail to {r['author']['name'] or r['author']['to']}]({r['author']['mailto']}) "
+                             "(opens your own e-mail program; you review and send it).")
+            else:
+                links.append("4. **Author:** no author e-mail address in the record.")
+            st.markdown("\n".join(links))
+            st.code(r["ill"], language=None)
+            if o["status"].startswith("NEEDED"):
+                c1, c2, c3 = st.columns([2, 1, 1])
+                route = c1.selectbox("How did you request it?", list(EA.ROUTES), format_func=EA.ROUTES.get, key=f"rt_{rid}")
+                if c2.button("Mark as requested", key=f"rq_{rid}", width="stretch"):
+                    run.mark_requested(rid, route); st.rerun()
+                if c3.button("Not needed", key=f"nn_{rid}", width="stretch"):
+                    run.mark_not_needed(rid); st.rerun()
+    if not S["outbox"]:
+        st.caption("Every paper worth reading had a free legal copy.")
+    st.markdown("**Expert-translation queue** (machine gists are for triage only, never evidence)")
+    st.dataframe(pd.DataFrame([{"Language": q["language"], "Citation": q["citation"][:160],
+                                "Gist (machine)": q.get("gist (machine, triage only)") or "", "Status": q["status"]}
+                               for q in S["translation_queue"]], columns=["Language", "Citation", "Gist (machine)", "Status"]),
+                 width="stretch", hide_index=True)
+    st.markdown("**A copy arrived?** Upload it and the paper is read and checked.")
+    waiting = {o["record"]: o["citation"] for o in S["outbox"] if o["status"].startswith(("NEEDED", "REQUESTED"))}
+    waiting.update({q["record"]: q["citation"] for q in S["translation_queue"] if q["status"].startswith("QUEUED")})
+    if waiting:
+        rid = st.selectbox("Paper", list(waiting), format_func=lambda r: waiting[r][:120])
+        pdf = st.file_uploader("PDF", type=["pdf"], key="inbox_pdf")
+        expert = st.checkbox("This is an expert English translation")
+        if pdf is not None and st.button("Add and read it"):
+            try:
+                with st.spinner("Reading and checking…"):
+                    run.add_document(rid, pdf.getvalue(), expert_translation=expert)
+                st.success("Added. The briefing has been updated.")
+            except Exception as e:
+                st.error(str(e))
+    else:
+        st.caption("Nothing is waiting for a copy.")
+
+
+# =====================================================================================================================
 # Results
 # =====================================================================================================================
 def results(run):
@@ -431,45 +510,7 @@ def results(run):
         else:
             st.info("No facts yet.")
     with tabs[2]:
-        st.markdown("**Library requests** (papers with no free copy). Approve the ones you want, then send the request "
-                    "list below through your own library or document-supply service. **The app never sends anything:** "
-                    "approving only adds a paper to your request list. When a PDF arrives, upload it further down.")
-        for o in [o for o in S["outbox"] if o["status"].startswith("AWAITING")]:
-            c1, c2, c3 = st.columns([6, 1, 1])
-            c1.caption(o["citation"][:220])
-            if c2.button("Approve", key=f"ap_{o['record']}"):
-                run.approve_request(o["record"]); st.rerun()
-            if c3.button("Decline", key=f"de_{o['record']}"):
-                run.approve_request(o["record"], False); st.rerun()
-        st.dataframe(pd.DataFrame([{"Citation": o["citation"][:160], "Why": o["reason"], "Status": o["status"]}
-                                   for o in S["outbox"]], columns=["Citation", "Why", "Status"]), width="stretch", hide_index=True)
-        req = run.request_list()
-        if req:
-            st.markdown("**Your request list** (approved papers: copy it, or download it and send it to your library)")
-            st.code(req, language=None)
-            st.download_button("Download the request list (.txt)", req, file_name=f"{EA.run_name(run.drug)}_library_requests.txt",
-                               mime="text/plain")
-        st.markdown("**Expert-translation queue** (machine gists are for triage only, never evidence)")
-        st.dataframe(pd.DataFrame([{"Language": q["language"], "Citation": q["citation"][:160],
-                                    "Gist (machine)": q.get("gist (machine, triage only)") or "", "Status": q["status"]}
-                                   for q in S["translation_queue"]], columns=["Language", "Citation", "Gist (machine)", "Status"]),
-                     width="stretch", hide_index=True)
-        st.markdown("**A copy arrived?** Upload it and the paper is read and checked.")
-        waiting = {o["record"]: o["citation"] for o in S["outbox"] if o["status"].startswith("APPROVED")}
-        waiting.update({q["record"]: q["citation"] for q in S["translation_queue"] if q["status"].startswith("QUEUED")})
-        if waiting:
-            rid = st.selectbox("Paper", list(waiting), format_func=lambda r: waiting[r][:120])
-            pdf = st.file_uploader("PDF", type=["pdf"], key="inbox_pdf")
-            expert = st.checkbox("This is an expert English translation")
-            if pdf is not None and st.button("Add and read it"):
-                try:
-                    with st.spinner("Reading and checking…"):
-                        run.add_document(rid, pdf.getvalue(), expert_translation=expert)
-                    st.success("Added. The briefing has been updated.")
-                except Exception as e:
-                    st.error(str(e))
-        else:
-            st.caption("Nothing is waiting: approve a library request first, or wait for a translation.")
+        library_tab(run)
     with tabs[3]:
         left, right = st.columns([2, 3], gap="large")
         with left:

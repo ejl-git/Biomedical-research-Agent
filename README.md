@@ -17,6 +17,14 @@ compound's own registry entries and literature.
 - `tests/`: offline tests with a made-up compound and mocked network and model. Run `python3 tests/test_offline.py`
   and `python3 tests/test_app.py`.
 
+## Agents
+The **Planner** runs first and owns everything that shapes a run: the scope guard, the names (three-layer cleanup),
+the languages and each question's scope (population, years, study types, what counts as the answer, assumptions,
+ambiguities), which the client confirms. The Scout, Triage agent, Librarian, Reader, Sceptic, Briefing and
+Investigator then work within that confirmed scope. Confidence follows one general evidence hierarchy for whatever
+population is in scope: controlled study > uncontrolled study > case report or series > review or second-hand, with
+"high" needing a controlled study of at least 20 participants (people, animals or samples) read beyond the abstract.
+
 ## What the client sees
 0. **Model mode.** Development (Gemini Flash-Lite) or Final (Gemma 4). Nothing else loads until a mode is chosen.
 1. **Compound.** Any drug or compound. The scope guard refuses things that are not (for example "french fries"),
@@ -37,16 +45,28 @@ compound's own registry entries and literature.
 
 ## Safeguards kept from v4.x
 Era sweep (eras from the compound's literature), reference chasing, coverage-gap filling, triage, free PDFs, library
-requests approved by a human (approving only adds the paper to a request list the client sends through their own
-library; the app never sends anything), the expert-translation rule (non-English papers are not read until an expert translation
+"how to get it" for every paper with no free copy (see below), the expert-translation rule (non-English papers are not read until an expert translation
 is uploaded), one paper per Reader request with quotes and dose as written, unit-aware mg/day checks, Sceptic code
 checks (quote overlap at least 70%, numbers, arithmetic) plus a model review with fixed issue codes, off-target and
 reagent detection, second-hand detection, v4.1 confidence rules, and the Investigator's off-topic guard.
+
+## Papers with no free copy
+The Library tab gives each one the real routes, and the client chooses and sends; the app never sends or buys
+anything: (1) the DOI link to the publisher's page (access check or pay per view), (2) a "Find it at my library"
+OpenURL link if the library's link-resolver base URL is set, (3) the fields interlibrary-loan and document-delivery
+forms ask for (article title, authors, journal, ISSN, year, volume, issue, pages, DOI, PMID) as text or a CSV for a
+bulk order, and (4) a draft e-mail to the author when an address is in the record. Status: needed → requested (the
+client marks it, saying how) → received (PDF uploaded, then read and checked).
+
+For deployment, a commercial document-delivery service plugs in at `Run.order_copy()` in
+`evidence_agent/pipeline.py`: orders up to `spend_limit_per_paper` without asking, above it only with a named
+person's approval, all logged with the run. It is not connected in this version.
 
 ## Secrets (App settings → Secrets)
 ```toml
 GOOGLE_API_KEY = "..."   # required: Google AI Studio key (both modes use it)
 CONTACT_EMAIL = "..."    # optional: sent to Unpaywall when looking for free full texts
+LIBRARY_RESOLVER_URL = "..."   # optional: your library's OpenURL resolver base URL (can also be typed in the app)
 ```
 `MODEL_MODE` is no longer used: the mode is chosen in the app.
 

@@ -55,7 +55,7 @@ Is "{drug}" a drug, medicine, pharmaceutical or biologically active compound wit
 pharmacological literature? Foods, dishes, people, jobs, places, sports, vehicles, objects and general topics are NOT.
 Obscure, old, regional or investigational compounds ARE: when unsure, say true.
 Return JSON: {{"drug_ok": true, "kind": "approved drug|investigational drug|natural compound|biologic|chemical|not a drug or compound", "why": "max 15 words"}}""",
-                   label="scope: compound", agent="Scope guard", max_seconds=60) if llm else None   # registries answer: no model call
+                   label="scope: compound", agent="Planner", max_seconds=60) if llm else None   # registries answer: no model call
     got = got if isinstance(got, dict) else {}
     model_ok = as_bool(got.get("drug_ok"))
     if registry:
@@ -89,7 +89,7 @@ treatments are in scope; food, sport, people, general knowledge and requests to 
 Also give up to 6 Europe PMC search terms (not the compound's names) and up to 12 short lowercase keywords likely to
 appear in passages that answer it.
 Return JSON: {{"q1": {{"on_topic": true, "why": "max 12 words", "search_terms": [], "keywords": []}}}}""",
-                   label="scope: questions", agent="Scope guard", max_seconds=90) if llm else None
+                   label="scope: questions", agent="Planner", max_seconds=90) if llm else None
     got = got if isinstance(got, dict) else {}
     out = []
     for i, text in enumerate(qs, 1):
@@ -140,7 +140,7 @@ Return JSON: {{"interpretation": "the question restated precisely, max 30 words"
 "outcome": "what will count as the answer and in which units, e.g. how doses will be reported; max 25 words",
 "assumptions": ["up to 4 short assumptions you made"],
 "ambiguities": ["up to 3 short points the client may want to clarify"]}}""",
-                   label="scope: interpret question", agent="Scope guard", max_seconds=90) if llm else None
+                   label="scope: interpret question", agent="Planner", max_seconds=90) if llm else None
     got = got if isinstance(got, dict) else {}
     if not got:
         return base

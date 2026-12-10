@@ -151,7 +151,7 @@ names with catalogue labels, depositor notes and other substances. Sort each one
 NAMES:
 {listing}
 Return JSON with only the N labels: {{"generic": [], "trade": [], "foreign": [], "chemical": [], "abbreviation": [],
-"code": [], "related": [], "junk": []}}""", label="names: sort", agent="Names")
+"code": [], "related": [], "junk": []}}""", label="names: sort", agent="Planner")
         return got if isinstance(got, dict) else None
 
     answers = net.parallel(one, chunks, deadline_s=deadline_s, workers=2) if (llm and chunks) else [None] * len(chunks)

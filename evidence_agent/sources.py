@@ -32,7 +32,25 @@ def rec_from_epmc(x):
             "issn": j.get("issn") or j.get("essn"), "volume": ji.get("volume"), "issue": ji.get("issue"),
             "pages": x.get("pageInfo"), "pmid": x.get("pmid"), "doi": x.get("doi"), "pmcid": x.get("pmcid"),
             "abstract": clean(x.get("abstractText")), "language": (x.get("language") or "eng").lower(),
-            "cited_by": x.get("citedByCount", 0), "pub_types": ((x.get("pubTypeList") or {}).get("pubType") or [])}
+            "cited_by": x.get("citedByCount", 0), "pub_types": ((x.get("pubTypeList") or {}).get("pubType") or []),
+            "emails": author_emails(x)}
+
+
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def author_emails(x):
+    """Author e-mail addresses printed in the record's affiliations (the corresponding author's, usually), with the
+    author's name: [{"name", "email"}], at most 3. Europe PMC core results carry them for many recent papers."""
+    out = []
+    for a in ((x.get("authorList") or {}).get("author") or []):
+        texts = [a.get("affiliation") or ""] + [d.get("affiliation") or "" for d in
+                                                ((a.get("authorAffiliationDetailsList") or {}).get("authorAffiliation") or [])]
+        for m in _EMAIL.findall(" ".join(texts)):
+            m = m.rstrip(".")
+            if m not in [o["email"] for o in out]:
+                out.append({"name": a.get("fullName") or a.get("lastName") or "", "email": m})
+    return out[:3]
 
 
 def epmc_search(query, from_year=None, to_year=None, page_size=25, timeout=20):
