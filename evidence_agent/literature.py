@@ -86,33 +86,58 @@ def detect_languages(names, sample=300, deadline_s=60):
     return sorted(out, key=lambda x: x["name"].lower())
 
 
-def literature_eras(names, parts=4, deadline_s=60):
-    """Eras cut from the compound's own publication record: Europe PMC counts per decade (in parallel), grouped into
-    up to `parts` eras with about the same number of papers each. Returns (eras, decade counts); a general fallback
-    if Europe PMC doesn't answer. Each era is [from_year, to_year, label]."""
+def literature_eras(names, window=None, max_eras=10, min_share=0.03, deadline_s=60):
+    """Eras cut from the compound's own publication record, a decade at a time: Europe PMC counts per decade (in
+    parallel), limited to the question's years if it names them. Each decade with a fair share of the papers is its
+    own era; sparse decades are merged into their neighbour, and at most max_eras eras are kept (the smallest
+    neighbours are merged first). Returns (eras, decade counts); a general fallback if Europe PMC doesn't answer.
+    Each era is [from_year, to_year, label]."""
     q = names_query(names)
+    lo_year, hi_year = (int(window[0]), int(min(window[1], YEAR_NOW))) if window else (1800, YEAR_NOW)
     spans = [(1800, 1899)] + [(lo, min(lo + 9, YEAR_NOW)) for lo in range(1900, YEAR_NOW + 1, 10)]
-    counts = net.parallel(lambda s: epmc_count(f"({q}) AND PUB_YEAR:[{s[0]} TO {s[1]}]"), spans, deadline_s=deadline_s)
+    spans = [(max(a, lo_year), min(b, hi_year)) for a, b in spans if b >= lo_year and a <= hi_year]
+    counts = net.parallel(lambda sp: epmc_count(f"({q}) AND PUB_YEAR:[{sp[0]} TO {sp[1]}]"), spans, deadline_s=deadline_s,
+                          workers=4)
     if sum(c is None for c in counts) > 2 or all(not c for c in counts):    # one or two lost counts don't matter
-        return [[1800, 1969, "up to 1969"], [1970, 1994, "1970-1994"], [1995, 2019, "1995-2019"],
-                [2020, 2100, "2020 onwards"]], None
-    decades = [(lo, hi, n or 0) for (lo, hi), n in zip(spans, counts)]
+        cuts = [[1800, 1969], [1970, 1994], [1995, 2019], [2020, 2100]]
+        eras = [[max(a, lo_year), min(b, hi_year) if b < 2100 else 2100] for a, b in cuts if b >= lo_year and a <= hi_year]
+        return [[a, b, era_label(a, b, k == 0, k == len(eras) - 1)] for k, (a, b) in enumerate(eras)], None
+    decades = [[lo, hi, n or 0] for (lo, hi), n in zip(spans, counts)]
     while decades and decades[0][2] == 0:                 # start at the compound's first decade in print
         decades.pop(0)
     total = sum(n for _, _, n in decades)
     if not total:
-        return [[1800, 2100, "all years"]], []
-    cuts, cur_lo, acc, k = [], decades[0][0], 0, 1
-    for i, (lo, hi, n) in enumerate(decades):
-        acc += n
-        if k < parts and acc >= total * k / parts and i < len(decades) - 1:
-            cuts.append([cur_lo, hi])
-            cur_lo = decades[i + 1][0]
-            while k < parts and acc >= total * k / parts:   # one busy decade can fill several shares
-                k += 1
-    cuts.append([cur_lo, decades[-1][1]])
-    eras = []
-    for j, (lo, hi) in enumerate(cuts):
-        label = f"up to {hi}" if j == 0 and len(cuts) > 1 else f"{lo} onwards" if j == len(cuts) - 1 else f"{lo}-{hi}"
-        eras.append([1800 if j == 0 else lo, 2100 if j == len(cuts) - 1 else hi, label])
-    return eras, [list(d) for d in decades]
+        return [[lo_year if window else 1800, 2100, "all years"]], []
+    eras = [list(d) for d in decades]
+    floor = max(5, total * min_share)
+    k = 0
+    while k < len(eras) - 1:                              # sparse decades join the next one
+        if eras[k][2] < floor:
+            eras[k + 1] = [eras[k][0], eras[k + 1][1], eras[k][2] + eras[k + 1][2]]
+            eras.pop(k)
+        else:
+            k += 1
+    if len(eras) > 1 and eras[-1][2] < floor:             # a sparse last decade joins the one before
+        eras[-2] = [eras[-2][0], eras[-1][1], eras[-2][2] + eras[-1][2]]
+        eras.pop()
+    while len(eras) > max_eras:                           # too many: merge the smallest neighbouring pair
+        k = min(range(len(eras) - 1), key=lambda i: eras[i][2] + eras[i + 1][2])
+        eras[k:k + 2] = [[eras[k][0], eras[k + 1][1], eras[k][2] + eras[k + 1][2]]]
+    out = []
+    for j, (lo, hi, _) in enumerate(eras):
+        first, last = j == 0, j == len(eras) - 1
+        lo2 = (lo_year if window else 1800) if first else lo
+        hi2 = 2100 if last else hi
+        out.append([lo2, hi2, era_label(lo, hi, first and not window, last)])
+    return out, [list(d) for d in decades]
+
+
+def era_label(lo, hi, open_start=False, open_end=False):
+    """'1970s', '1950-1969', 'up to 1969', '2020 onwards'."""
+    if open_start and not open_end:
+        return f"up to {hi}"
+    if open_end and not open_start:
+        return f"{lo} onwards" if hi - lo >= 9 or hi >= YEAR_NOW else f"{lo}-{hi}"
+    if lo % 10 == 0 and hi == lo + 9:
+        return f"{lo}s"
+    return f"{lo}-{hi}"

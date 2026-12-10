@@ -441,11 +441,35 @@ def test_question_scope():
     assert "Scope you confirmed" in EA.briefing_html(run.state)
 
 
+def test_briefing_numbers():
+    run = run_pipeline()
+    real = run.llm.json
+    tries = []
+
+    def liar(prompt, label="", **kw):
+        if label.startswith("brief q1"):
+            tries.append(label)
+            fs = re.findall(r"(F\d+) \[verified", prompt)
+            return {"answer": "Mild nausea was reported in 4 of 60 patients. Doses of 9999 mg were common.",
+                    "points": [{"f": fs[0], "sentence": "Given at 7777 mg."}, {"f": fs[0], "sentence": "A supported point."}],
+                    "confidence": "high", "caveat": "c"}
+        return real(prompt, label=label, **kw)
+
+    run.llm.json = liar
+    run.brief()
+    a = run.state["briefing"]["answers"]["q1"]
+    assert tries == ["brief q1", "brief q1 (retry: numbers)"]           # one retry naming the numbers
+    assert "9999" not in a["answer"] and "4 of 60 patients" in a["answer"]  # the unsupported sentence is dropped
+    assert [p["text"] for p in a["points"]] == ["A supported point."]
+    assert any("9999" in r for r in a["removed_for_numbers"]) and any("7777" in r for r in a["removed_for_numbers"])
+    assert "could not be matched" not in a["answer"]
+
+
 def test_estimate():
     langs = [{"code": "eng", "records": 900}, {"code": "deu", "records": 45}, {"code": "jpn", "records": 25}]
     full = EA.estimate(langs, ["eng", "deu"], 2, "final")
     capped = EA.estimate(langs, ["eng", "deu"], 2, "final", read_cap=5)
-    assert full["triaged"] == 250 + 45 and capped["read"] == 5 and capped["calls"] < full["calls"]
+    assert full["triaged"] == 600 + 45 and capped["read"] == 5 and capped["calls"] < full["calls"]
     assert EA.estimate(langs, ["eng"], 1, "dev")["minutes"] < full["minutes"]
 
 

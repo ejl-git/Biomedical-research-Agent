@@ -116,6 +116,8 @@ def briefing_html(state):
             + criteria_html(a.get("criteria"), a.get("evidence_size"), a.get("thresholds"))
             + f'<div>{e(a["answer"])}</div><ul style="margin:6px 0 4px 18px;padding:0">{pts}</ul>{extra}'
             + (f'<div style="font-size:12px;color:#555"><i>{e(a["caveat"])}</i></div>' if a.get("caveat") else "")
+            + (f'<div style="font-size:11px;color:#777">{len(a["removed_for_numbers"])} sentence(s) left out: they used '
+               'numbers that are not in the verified facts.</div>' if a.get("removed_for_numbers") else "")
             + (f'<div style="font-size:12px;color:#8a5a00;margin-top:4px"><b>Still missing:</b> {e("; ".join(gaps))}</div>' if gaps else "")
             + changed)
     refs = "".join(f'<div style="font-size:11px;margin:2px 0">[{n}] {e(citation(recs[rid]))} '

@@ -246,7 +246,7 @@ class Run:
         nq = names_query(names)
         if not self.meta.get("eras"):
             self.progress("Scout", "Working out the eras from the compound's own publication record")
-            self.meta["eras"], self.meta["decade_counts"] = literature_eras(names)
+            self.meta["eras"], self.meta["decade_counts"] = literature_eras(names, window=self.window)
         eras = self.meta["eras"]
         topic = self.topic_query()
         other = [c for c in self.meta["languages"] if c != "eng"][:s["max_language_queries"]]
@@ -262,16 +262,24 @@ class Run:
                 jobs.append((f"({nq}) AND LANG:eng", lo, hi, f"{label}, English", s["page_size_names"]))
                 if topic:
                     jobs.append((f"({nq}) AND ({topic}) AND LANG:eng", lo, hi, f"{label}, English, on-topic", s["page_size"]))
-            for c in other:
-                jobs.append((f"({nq}) AND {lang_query(c)}", lo, hi, f"{label}, {lang_name(c)}", s["page_size_names"]))
-        self.progress("Scout", f"Sweep: {len(jobs)} searches ({len(eras)} eras x {len(other) + ('eng' in self.meta['languages'])} languages), in parallel")
+        # Other languages hold far fewer papers: one search per language over the whole span (up to 200 each);
+        # gap filling below goes era by era only where a language has more papers than that search returned.
+        span = self.clip(eras[0][0], eras[-1][1]) if eras else None
+        for c in other:
+            if span:
+                jobs.append((f"({nq}) AND {lang_query(c)}", span[0], span[1], f"all years, {lang_name(c)}", 2 * s["page_size_names"]))
+        self.progress("Scout", f"Sweep: {len(jobs)} searches in parallel ({len(eras)} eras: "
+                               f"{', '.join(e[2] for e in eras)}; English by era, {len(other)} other language(s) over all years)")
         net_mark = len(net.FAILURES)
         results = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], j[4]), jobs, deadline_s=240)
         sweep = []
-        for (q, lo, hi, desc, _), res in zip(jobs, results):
+        truncated = set()
+        for (q, lo, hi, desc, size), res in zip(jobs, results):
             recs, hits = res if res else ([], None)
             kept = [r for r in (self.add_record(x, f"sweep: {desc}") for x in recs) if r]
             sweep.append({"search": desc, "hits": hits, "kept": len(kept)})
+            if desc.startswith("all years, ") and (hits is None or hits > len(recs)):
+                truncated.add(desc.split(", ", 1)[1])
         self.meta["sweep"] = sweep
         self.progress("Scout", f"Sweep done: {len(self.state['records'])} papers in the pool")
         # Reference lists of the most-cited reviews: the classic way older papers turn up
@@ -289,7 +297,8 @@ class Run:
         # Coverage gaps: thin era x language cells get a simpler names-only search (code), then the Scout agent
         # suggests up to 3 more searches from the coverage table (one small model request), which code runs.
         first = (self.meta.get("decade_counts") or [[1800]])[0][0]
-        thin = [(e, c) for e in eras for c in self.meta["languages"] if cov[e[2]][c] < 3 and e[1] >= first and self.clip(e[0], e[1])]
+        thin = [(e, c) for e in eras for c in self.meta["languages"] if cov[e[2]][c] < 3 and e[1] >= first and self.clip(e[0], e[1])
+                and (c == "eng" or lang_name(c) in truncated)]
         jobs = [(f"({nq}) AND {lang_query(c)}", *self.clip(e[0], e[1]), f"gap: {e[2]}, {lang_name(c)}") for e, c in thin][:24]
         before = len(self.state["records"])
         res = net.parallel(lambda j: epmc_search(j[0], j[1], j[2], s["page_size_names"]), jobs, deadline_s=180)
@@ -936,6 +945,27 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
             out.append(f"{len(unread)} high-priority paper(s) not read yet")
         return out
 
+    def allowed_numbers(self, facts, q=None):
+        """Every number a briefing may state: those in the facts (text, dose as written, quote, population, n, the
+        checked mg/day) and their papers' years, plus the years the question and its window name."""
+        out = set()
+        for f in facts:
+            out |= numbers(" ".join(str(f.get(k) or "") for k in ("fact", "dose", "quote", "population", "n")))
+            if f.get("mgday_ok") is not False:
+                out |= numbers(" ".join(f"{x:g}" for x in (f.get("dose_mg_per_day"), f.get("dose_mg_per_day_max")) if x))
+            out |= numbers(self.state["records"].get(f["paper"], {}).get("year"))
+        if q:
+            out |= numbers(q["text"]) | numbers(" ".join(str(x) for x in (q.get("window") or [])[:2]))
+        return out | {str(YEAR_NOW)}
+
+    def unsupported(self, got, labels, facts, allowed):
+        """Numbers in a briefing answer (or in a point, beyond its own fact's numbers) that no verified fact gives."""
+        bad = numbers(got.get("answer")) - allowed
+        for p in got.get("points") or []:
+            if isinstance(p, dict) and p.get("f") in labels:
+                bad |= numbers(p.get("sentence")) - allowed - self.allowed_numbers([facts[labels[p["f"]]]])
+        return bad
+
     def pick_facts(self, facts, k):
         """At most k facts for one briefing request: strongest first (verified, first-hand, human), taking turns over
         the decades so a long time span stays represented."""
@@ -971,29 +1001,50 @@ Return a JSON list (only facts with a problem): [{{"f": "F1", "code": "duplicate
             listing = "\n".join(f"{lab} [{facts[fid]['status']}{', second-hand' if facts[fid].get('secondary') else ''}] "
                                 f"{self.state['records'][facts[fid]['paper']]['year']} {facts[fid]['study_type']}, "
                                 f"{facts[fid]['species']}, n={facts[fid]['n']}: {facts[fid]['fact']}" for lab, fid in labels.items())
-            got = self.llm.json(f"""Today's date is {today()}. Write the answer to this question about {self.drug} using ONLY the facts below.
+            prompt = f"""Today's date is {today()}. Write the answer to this question about {self.drug} using ONLY the facts below.
 QUESTION: {q['text']}
 CONFIRMED SCOPE: {scope_text(q)}
 {f"TIME WINDOW: {w[0]}-{min(w[1], YEAR_NOW)}. Say which years the facts actually cover." if w else ""}
 FACTS (challenged ones are disputed; say so if you use them):
 {listing or "(no facts yet)"}
+Every number you write must appear in a VERIFIED fact above, exactly as given there (no conversions, sums or ranges
+built from several facts).
 Return JSON: {{"answer": "2-3 sentences, plain language", "points": [{{"f": "F1", "sentence": "max 30 words"}}] (max 6, spread over the years if you can),
-"confidence": "high|moderate|low", "caveat": "one sentence"}}""", label=f"brief {key}", agent="Briefing") if facts else None
-            got = got if isinstance(got, dict) else {}
-            pts = [{"fact": labels[p["f"]], "text": str(p.get("sentence") or "")[:250]}
-                   for p in got.get("points") or [] if isinstance(p, dict) and p.get("f") in labels][:6]
+"confidence": "high|moderate|low", "caveat": "one sentence"}}"""
+            allowed = self.allowed_numbers([f for f in facts.values() if f["status"] == "verified"], q)
+            got, removed = None, []
+            for attempt in range(2):                      # the numbers check; one retry naming the offending numbers
+                got = self.llm.json(prompt, label=f"brief {key}" + (" (retry: numbers)" if attempt else ""),
+                                    agent="Briefing") if facts else None
+                got = got if isinstance(got, dict) else {}
+                bad = self.unsupported(got, labels, facts, allowed)
+                if not bad or not facts:
+                    break
+                prompt += (f"\nYOUR PREVIOUS ANSWER used numbers that are not in the verified facts: {', '.join(sorted(bad))}. "
+                           "Write it again using only numbers that appear in the verified facts.")
+            pts = []
+            for p in got.get("points") or []:
+                if isinstance(p, dict) and p.get("f") in labels:
+                    text = str(p.get("sentence") or "")[:250]
+                    own = allowed | self.allowed_numbers([facts[labels[p["f"]]]], q)
+                    if numbers(text) - own:                 # a point may only use its own fact's numbers
+                        removed.append(text)
+                    else:
+                        pts.append({"fact": labels[p["f"]], "text": text})
+            pts = pts[:6]
             answer = str(got.get("answer") or ("No checked evidence answers this yet." if not facts else
                                                "The model gave no answer; see the evidence table."))
-            cited = " ".join(facts[p["fact"]]["fact"] + " " + (facts[p["fact"]].get("quote") or "") for p in pts)
-            if pts and not numbers(answer) <= numbers(cited + " " + " ".join(f["fact"] for f in facts.values())):
-                answer += " (Some numbers in this answer could not be matched to the cited facts: check the table.)"
+            kept = []
+            for sent in re.split(r"(?<=[.!?])\s+", answer.strip()):
+                (removed if numbers(sent) - allowed else kept).append(sent)
+            answer = " ".join(kept) or "See the checked facts below: the written summary used numbers that are not in them."
             conf, crit = self.confidence_detail(all_facts, key)
             size_text = size_summary([f for f in all_facts if f["status"] == "verified" and not f.get("secondary")
                                       and (f.get("species") or "human") in self.allowed_species(key)])
             return key, {"question": q["text"], "answer": answer, "points": pts, "caveat": str(got.get("caveat") or ""),
                          "confidence": conf, "criteria": crit, "evidence_size": size_text,
                          "thresholds": {k: v for k, v in self.settings["min_n"].items() if v}, "model_confidence": got.get("confidence"),
-                         "scope": scope_text(q),
+                         "scope": scope_text(q), "removed_for_numbers": removed,
                          "fact_ids": list(facts), "gaps": self.gaps(key)}
 
         for res in net.parallel(one, list(self.questions), deadline_s=400, workers=self.settings["model_workers"]):
@@ -1159,15 +1210,16 @@ Return JSON: {{"in_scope": true, "why": "max 15 words", "keywords": [up to 6 wor
 def estimate(languages, chosen, n_questions, mode, triage_cap=None, read_cap=None, workers=None):
     """A rough forecast, before a run, of model requests and minutes for the client's choices.
     languages: detect_languages() rows; chosen: the codes ticked. The Scout keeps at most ~100 papers per language
-    per sweep (4 eras x 25) plus reference lists and gap filling; about 1 in 4 papers is usually worth reading."""
+    per sweep (English by decade, other languages up to 200 each) plus reference lists and gap filling; about 1 in 4
+    papers is usually worth reading."""
     chosen = {lang_key(c) for c in chosen}
     pool = 0
     for l in languages:
         if lang_key(l["code"]) in chosen:
             n = l.get("records") or 0
-            pool += min(n, 250) if l["code"] == "eng" else min(n, 125)
+            pool += min(n, 600) if l["code"] == "eng" else min(n, 200)
     triaged = min(pool, triage_cap) if triage_cap else pool
-    english = sum(min(l.get("records") or 0, 250) for l in languages if l["code"] == "eng" and "eng" in chosen)
+    english = sum(min(l.get("records") or 0, 600) for l in languages if l["code"] == "eng" and "eng" in chosen)
     to_read = max(1, round(min(english, triaged) * 0.25))
     to_read = min(to_read, read_cap) if read_cap else to_read
     calls = 3 + -(-triaged // DEFAULTS["triage_batch"]) + to_read + -(-to_read * 3 // DEFAULTS["sceptic_batch"]) + n_questions
