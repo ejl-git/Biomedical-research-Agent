@@ -105,7 +105,7 @@ with st.sidebar:
         st.markdown(f"**Compound:** {ss['compound']}")
         if st.button("Start a new search", width="stretch", key="new_search_sidebar"):
             if "run" in ss:
-                ss["confirm_new"] = "top"         # results exist: ask first (shown at the top of the page)
+                ss["confirm_new"] = "sidebar"     # results exist: ask first, right here in the sidebar (always in view)
             else:
                 reset(*SETUP_KEYS)
             st.rerun()
@@ -515,7 +515,8 @@ def library_tab(run):
 # Start a new search: back to the first screen, with a warning and a last chance to save the results
 # =====================================================================================================================
 def new_search_panel(run, where):
-    """where: 'top' (asked from the sidebar) or 'end' (bottom of the results)."""
+    """where: 'sidebar' (asked from the sidebar, so the question appears there, always in view) or 'end' (the
+    bottom of the results)."""
     if where == "end" and ss.get("confirm_new") != "end":
         st.divider()
         st.markdown("**Finished with this compound?**")
@@ -531,7 +532,7 @@ def new_search_panel(run, where):
         st.download_button("Download this run first (state.json)", data=json.dumps(run.state, indent=1, default=str),
                            file_name=f"{EA.run_name(run.drug)}_{run.mode}_state.json", mime="application/json",
                            key=f"save_before_new_{where}")
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3 = (st.container(), st.container(), st.container()) if where == "sidebar" else st.columns(3)
         if c1.button(f"New search, keep {MODE_NAME.split(' (')[0]} mode", type="primary", key=f"new_keep_{where}", width="stretch"):
             reset(*SETUP_KEYS); st.rerun()
         if c2.button("Back to the very start (choose the mode again)", key=f"new_mode_{where}", width="stretch"):
@@ -643,9 +644,10 @@ if "run" in ss:
     if worker is not None and worker.is_alive():
         show_progress(ss["run"])
     else:
-        new_search_panel(ss["run"], "top")
         results(ss["run"])
         new_search_panel(ss["run"], "end")
+    with st.sidebar:
+        new_search_panel(ss["run"], "sidebar")
 elif "scope" not in ss:
     step_compound()
 elif ss["scope"]["refusal"] and not ss["scope"].get("overridden"):

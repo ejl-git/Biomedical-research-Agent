@@ -85,7 +85,13 @@ def test_app_flow():
     # Start a new search: warns, offers the download, then goes back to the compound screen in the same mode
     at.button[[b.key for b in at.button].index("new_search_end")].click().run()
     assert any("Start a new search?" in w.value for w in at.warning)
-    click(at, "New search, keep Development mode")
+    click(at, "Cancel")
+    assert "confirm_new" not in at.session_state and "run" in at.session_state
+    # from the sidebar: the question must appear in the sidebar itself (the page may be scrolled far down)
+    at.sidebar.button[[b.key for b in at.sidebar.button].index("new_search_sidebar")].click().run()
+    assert any("Start a new search?" in w.value for w in at.sidebar.warning), "confirmation not shown in the sidebar"
+    sb = [b.label for b in at.sidebar.button]
+    at.sidebar.button[sb.index("New search, keep Development mode")].click().run()
     assert "run" not in at.session_state and "compound" not in at.session_state and at.session_state["mode"] == "dev"
     assert at.text_input[0].label == "Drug or compound"
     at.text_input[0].input(T.DRUG)
