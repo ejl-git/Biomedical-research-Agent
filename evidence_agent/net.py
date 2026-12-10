@@ -31,6 +31,22 @@ def _limit(host):
 def get(url, params=None, timeout=15, tries=3):
     """GET with a connect/read timeout, retried with back-off on timeouts, 429 and 5xx (honouring Retry-After).
     Returns the response, or None on failure or a real 'no' (400/404/422). Failures are recorded in FAILURES."""
+    return _get(url, params, timeout, tries)[0]
+
+
+def lookup_json(url, params=None, timeout=15, tries=3):
+    """(status, data): status is "ok" (data is the JSON), "no" (the service answered: not found) or "failed"
+    (it couldn't be reached). Lets a caller tell "not in the database" from "the database didn't answer"."""
+    r, status = _get(url, params, timeout, tries)
+    if r is None:
+        return status, None
+    try:
+        return "ok", r.json()
+    except ValueError:
+        return "failed", None
+
+
+def _get(url, params=None, timeout=15, tries=3):
     host = urllib.parse.urlsplit(url).hostname or ""
     reason = None
     for attempt in range(tries):
@@ -39,9 +55,9 @@ def get(url, params=None, timeout=15, tries=3):
             with _limit(host):
                 r = _SESSION.get(url, params=params, timeout=(8, timeout))
             if r.status_code == 200:
-                return r
+                return r, "ok"
             if r.status_code in (400, 404, 422):
-                return None                      # a real "no": not worth retrying
+                return None, "no"                # a real "no": not worth retrying
             reason = f"HTTP {r.status_code}"
             ra = r.headers.get("Retry-After", "")
             wait = min(30, int(ra)) if ra.isdigit() else wait
@@ -52,7 +68,7 @@ def get(url, params=None, timeout=15, tries=3):
         if attempt < tries - 1:
             time.sleep(wait)
     FAILURES.append((host, urllib.parse.urlsplit(url).path[-40:], reason))
-    return None
+    return None, "failed"
 
 
 def failure_summary(since=0):

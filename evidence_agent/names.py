@@ -3,7 +3,7 @@ catalogue entries by code. No per-name searches, so the list comes back in secon
 import re
 
 from . import net
-from .sources import pubchem_synonyms, chembl_match
+from .sources import pubchem_synonyms, chembl_match, pubchem_structure
 
 _CODE_PREFIXES = ("unii", "chembl", "chebi", "dtxsid", "dtxcid", "nsc", "akos", "mfcd", "zinc", "schembl", "bdbm",
                   "einecs", "ec ", "cas", "smr", "mls", "brd", "kbio", "spectrum", "prestwick", "bspbio", "ccg", "ncgc",
@@ -85,9 +85,10 @@ def clean_synonym(s):
 
 def gather_names(drug, deadline_s=20):
     """All known names for the compound, cleaned. Returns {"names": [{"name", "source", "tick"}], "pubchem_found",
-    "chembl"}. PubChem and ChEMBL are asked at the same time; the step never takes much longer than deadline_s."""
+    "chembl", "structure"} (structure: sources.pubchem_structure, for the scope guard). PubChem and ChEMBL are asked at the same time; the step never takes much longer than deadline_s."""
     drug = re.sub(r"\s+", " ", str(drug)).strip()
-    pubchem, chembl = net.parallel(lambda f: f(drug), [pubchem_synonyms, chembl_match], deadline_s=deadline_s)
+    pubchem, chembl, structure = net.parallel(lambda f: f(drug), [pubchem_synonyms, chembl_match, pubchem_structure],
+                                              deadline_s=deadline_s)
     pubchem = pubchem or []
     out, seen = [{"name": drug, "source": "the name you typed", "tick": True, "kind": "typed"}], {name_key(drug): 0}
 
@@ -127,7 +128,8 @@ def gather_names(drug, deadline_s=20):
                     salt_form=salt)
             elif c:
                 add(c, "PubChem", False, salt_form=salt)
-    return {"names": out, "pubchem_found": bool(pubchem), "chembl": chembl, "pubchem_count": len(pubchem)}
+    return {"names": out, "pubchem_found": bool(pubchem), "chembl": chembl, "pubchem_count": len(pubchem),
+            "structure": structure or {"status": "failed"}}
 
 
 # ---------- sorting the names: code first, then one batched model request ----------

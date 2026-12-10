@@ -1,5 +1,6 @@
-"""The scope guard: keeps the service on drugs and compounds and on questions about their evidence. Registries and
-code decide where they can; the model makes one small judgement; the client can override a refusal (it is logged)."""
+"""The scope guard: keeps the service on defined drugs and compounds and on questions about their evidence. The
+registries decide which compounds are in scope (see COMPOUND_RULE); the model only judges whether a question is on
+topic and suggests constituents after a refusal. The client can override a refusal (it is logged)."""
 import re
 from . import net
 from .text import time_window, STUDY_TYPES
@@ -46,33 +47,64 @@ def fallback_terms(question, names):
     return ws[:5], ws[:12]
 
 
-def check_compound(llm, drug, pubchem_found, chembl):
-    """Is it a drug or compound? Registries first (PubChem, ChEMBL); only if neither knows it, one small model judgement."""
-    registry = bool(pubchem_found or chembl)
-    got = None if registry else llm.json(f"""You are the scope guard for a service that reviews the published evidence on drugs and pharmaceutical
-compounds (approved, withdrawn, old, investigational, natural products, biologics).
-Is "{drug}" a drug, medicine, pharmaceutical or biologically active compound with a possible clinical or
-pharmacological literature? Foods, dishes, people, jobs, places, sports, vehicles, objects and general topics are NOT.
-Obscure, old, regional or investigational compounds ARE: when unsure, say true.
-Return JSON: {{"drug_ok": true, "kind": "approved drug|investigational drug|natural compound|biologic|chemical|not a drug or compound", "why": "max 15 words"}}""",
-                   label="scope: compound", agent="Planner", max_seconds=60) if llm else None   # registries answer: no model call
-    got = got if isinstance(got, dict) else {}
-    model_ok = as_bool(got.get("drug_ok"))
-    if registry:
-        ok, why = True, "found in " + " and ".join(x for x, f in [("PubChem", pubchem_found), ("ChEMBL", chembl)] if f)
-    elif model_ok is True:
-        ok, why = True, f"not in PubChem or ChEMBL, but judged a drug or compound ({got.get('kind', '?')}): {got.get('why', '')}"
-    elif model_ok is False:
-        ok, why = False, f"not in PubChem or ChEMBL, and judged not a drug or compound: {got.get('why') or got.get('kind')}"
+COMPOUND_RULE = ("Defined substances only: the name must resolve to a single defined compound with a structure in "
+                 "PubChem, or to a molecule in ChEMBL (small molecules and biologics such as proteins and antibodies). "
+                 "Mixtures, extracts and foods are refused; their defined constituents can be searched instead.")
+
+
+def check_compound(llm, drug, structure, chembl):
+    """The scope guard, decided by the registries alone (no model judgement, no allow or deny lists).
+    structure: sources.pubchem_structure(drug); chembl: sources.chembl_match(drug) ({} = no match, None = no answer).
+    Passes if PubChem resolves the name to a defined compound (a CID with an InChIKey), or ChEMBL lists it as a
+    molecule of a known type. The model is asked only after a refusal, to suggest defined constituents to try."""
+    structure = structure if isinstance(structure, dict) else {"status": "failed"}
+    ctype = (chembl or {}).get("type")
+    chembl_ok = bool(chembl) and bool(ctype) and str(ctype).lower() != "unknown"
+    pubchem_ok = structure.get("status") == "ok"
+    passed = []
+    if pubchem_ok:
+        n = len(structure.get("cids") or [])
+        passed.append(f"PubChem: a defined compound, {structure.get('title') or 'CID ' + str(structure['cids'][0])}"
+                      f" (CID {structure['cids'][0]}, {structure.get('formula') or 'structure on record'})"
+                      + (f"; {n} matching records" if n > 1 else ""))
+    if chembl_ok:
+        passed.append(f"ChEMBL: {chembl.get('chembl_id')}, {str(ctype).lower()}")
+    if passed:
+        ok, why, reason = True, "; ".join(passed), None
+    elif chembl and not chembl_ok:
+        ok, reason = False, "mixture"
+        why = "ChEMBL lists it, but not as a defined molecule (no structure or molecule type: a mixture, extract or undefined substance)"
+    elif structure.get("substance") == "ok" and structure.get("status") == "no":
+        ok, reason = False, "mixture"
+        why = "PubChem has it only as a substance record, not as a single defined compound (a mixture, extract or food)"
+    elif structure.get("status") == "failed" or chembl is None:
+        ok, reason = None, "unreachable"
+        why = "PubChem or ChEMBL didn't answer, so it couldn't be checked"
     else:
-        ok, why = None, "not in PubChem or ChEMBL (or they couldn't be reached), and no model answer"
+        ok, reason = False, "not found"
+        why = "not found in PubChem or ChEMBL"
+    resolved = structure.get("title") if pubchem_ok else (chembl or {}).get("name")
+    renamed = bool(resolved) and resolved.lower() != drug.lower() and not any(
+        drug.lower() == str(x[0]).lower() for x in (chembl or {}).get("synonyms") or [])
+    suggestions = []
+    if reason == "mixture" and llm:
+        got = llm.json(f""""{drug}" is a mixture, extract or food, not a single defined compound. List up to 3 of its
+best-known defined chemical constituents or active compounds that have their own pharmacological literature.
+Return JSON: {{"constituents": ["name", ...]}}. Return an empty list if there are none.""",
+                       label="scope: constituents", agent="Planner", max_seconds=45)
+        suggestions = short_terms((got or {}).get("constituents") if isinstance(got, dict) else [], 3)
     refusal = None
     if ok is False:
-        refusal = f'"{drug}" does not look like a drug or pharmaceutical compound ({why}).'
+        refusal = f'"{drug}" is not a single defined drug or compound: {why}.'
+        if reason == "not found":
+            refusal += " Check the spelling, or try its generic name."
+        if suggestions:
+            refusal += " Defined constituents you could search instead: " + ", ".join(suggestions) + "."
     elif ok is None:
-        refusal = f'"{drug}" could not be confirmed as a drug or compound ({why}). Check the spelling.'
-    return {"drug": drug, "drug_ok": ok, "why": why, "kind": got.get("kind"), "chembl": chembl,
-            "pubchem": bool(pubchem_found), "refusal": refusal}
+        refusal = f'"{drug}" could not be checked: {why}. Try again in a minute.'
+    return {"drug": drug, "drug_ok": ok, "why": why, "reason": reason, "rule": COMPOUND_RULE, "kind": ctype,
+            "chembl": chembl, "pubchem": pubchem_ok, "structure": structure, "resolved_to": resolved if renamed else None,
+            "suggestions": suggestions, "refusal": refusal}
 
 
 def check_questions(llm, drug, names, questions):

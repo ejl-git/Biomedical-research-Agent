@@ -1,7 +1,7 @@
 """The Planner: the first agent, before any searching. It owns everything that shapes a run, for any compound and
 any question, and hands the client each decision to confirm:
 
-  1. scope guard     is this a drug or compound? (PubChem / ChEMBL; one small request only if neither knows it)
+  1. scope guard     is this a single defined compound? (PubChem structure or ChEMBL molecule; no model judgement)
   2. names           every registry name, cleaned in three layers (code, one sorting request, grouped for the client)
   3. languages       which languages the compound's literature is written in (Europe PMC counts)
   4. question scope  for each question: on-topic check, then how it will be read (population, years, study types,
@@ -24,7 +24,7 @@ class Planner:
     def check_compound(self):
         """Step 1. Registry lookups in parallel, then the scope guard. Returns the scope dict (refusal or None)."""
         self.found = gather_names(self.compound)
-        self.scope = check_compound(self.llm, self.compound, self.found["pubchem_found"], self.found["chembl"])
+        self.scope = check_compound(self.llm, self.compound, self.found.get("structure"), self.found["chembl"])
         return self.scope
 
     def names(self):

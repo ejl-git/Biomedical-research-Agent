@@ -276,6 +276,27 @@ def pubchem_synonyms(drug, timeout=12, max_records=4):
     return out
 
 
+def pubchem_structure(drug, timeout=12):
+    """Does PubChem resolve the name to a defined compound with a structure? PubChem keeps defined compounds (each
+    with a structure, InChIKey and formula) apart from substance records (what depositors sent, which include
+    mixtures, extracts and foods). Returns {"status": "ok"|"no"|"failed", "cids", "title", "formula", "inchikey",
+    "substance": "ok"|"no"|"failed", "n_substances"}."""
+    q = urllib.parse.quote(drug)
+    got = net.parallel(lambda u: net.lookup_json(u, timeout=timeout), [
+        f"{PUBCHEM}/compound/name/{q}/property/Title,MolecularFormula,InChIKey/JSON",
+        f"{PUBCHEM}/substance/name/{q}/sids/JSON"], deadline_s=timeout * 2)
+    (cs, cdata), (ss_, sdata) = [g or ("failed", None) for g in got]
+    props = [p for p in ((cdata or {}).get("PropertyTable") or {}).get("Properties", []) if p.get("InChIKey")]
+    sids = []
+    for info in ((sdata or {}).get("InformationList") or {}).get("Information", []):
+        sids += info.get("SID", [])
+    out = {"status": "ok" if props else ("no" if cs in ("ok", "no") else "failed"),
+           "cids": [p.get("CID") for p in props], "substance": ss_ or "failed", "n_substances": len(sids)}
+    if props:
+        out.update(title=props[0].get("Title"), formula=props[0].get("MolecularFormula"), inchikey=props[0]["InChIKey"])
+    return out
+
+
 def chembl_match(drug, timeout=15):
     """ChEMBL molecule whose preferred name or a synonym is the drug, with its synonyms and their types.
     {} if ChEMBL answered with no match, None if it didn't answer."""
@@ -300,5 +321,5 @@ def chembl_match(drug, timeout=15):
                         seen.add(n.lower())
                         out.append([n, x.get("syn_type"), "salt form" if salt else ""])
             return {"chembl_id": m.get("molecule_chembl_id"), "parent_id": fam, "max_phase": m.get("max_phase"),
-                    "type": m.get("molecule_type"), "name": m.get("pref_name"), "synonyms": out}
+                    "type": m.get("molecule_type"), "structure_type": m.get("structure_type"), "name": m.get("pref_name"), "synonyms": out}
     return {}

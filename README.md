@@ -29,8 +29,13 @@ consistency, directness (first-hand) and reading beyond the abstract.
 
 ## What the client sees
 0. **Model mode.** Development (Gemini Flash-Lite) or Final (Gemma 4). Nothing else loads until a mode is chosen.
-1. **Compound.** Any drug or compound. The scope guard refuses things that are not (for example "french fries"),
-   with an override that is saved with the run.
+1. **Compound.** Any single, defined drug or compound. Rule: the name must resolve to a defined compound with a
+   structure in PubChem (a CID with an InChIKey, not only a substance record), or to a molecule of a known type in
+   ChEMBL (small molecules and biologics such as proteins and antibodies). No model judgement and no allow or deny
+   lists. Mixtures, extracts and foods are refused with the reason, and the model suggests defined constituents to
+   search instead. A name neither database knows is refused ("check the spelling"); if the databases don't answer
+   the app says so and asks you to try again. Every refusal has an override, saved with the run, and the rule
+   applied is shown in the setup and the briefing.
 2. **Names.** Every known name from PubChem and ChEMBL. Code drops registry codes and merges duplicate spellings; one
    model request sorts the rest into generic, trade, other-language, chemical (one shown, variants folded away),
    abbreviation, research code, related substance and excluded (catalogue labels and other junk, hidden but

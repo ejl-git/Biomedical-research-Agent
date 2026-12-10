@@ -39,6 +39,7 @@ def test_app_flow():
     at.text_input[0].input("french fries")
     click(at, "Continue")
     assert any("Out of scope" in e.value for e in at.error), [e.value for e in at.error]
+    assert any("Defined substances only" in c.value for c in at.caption)          # the rule applied is shown
     click(at, "Try another name")
     at.text_input[0].input(T.DRUG)
     click(at, "Continue")

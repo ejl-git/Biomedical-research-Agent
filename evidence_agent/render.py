@@ -127,7 +127,17 @@ def briefing_html(state):
             f'font-size:13px;line-height:1.4"><div style="font-size:17px;font-weight:700">Evidence briefing: {e(state["meta"]["drug"])}</div>'
             f'<div style="color:#666;font-size:12px">{e(B["time"])} · answered by {e(B["model"])} from the evidence ledger only · '
             f'{counts["verified"]} verified, {counts["challenged"]} challenged, {counts["rejected"]} rejected facts</div>'
-            + "".join(sections) + f'<div style="margin-top:14px;font-weight:700;font-size:12px">References</div>{refs}</div>')
+            + scope_line(state["meta"].get("scope")) + "".join(sections) + f'<div style="margin-top:14px;font-weight:700;font-size:12px">References</div>{refs}</div>')
+
+
+def scope_line(sc):
+    """Which compound rule was applied and why the compound passed (or that a person overrode a refusal)."""
+    if not isinstance(sc, dict) or not (sc.get("rule") or sc.get("why")):
+        return ""
+    verdict = (f"refused ({sc.get('why')}), overridden by the client" if sc.get("refusal") and sc.get("overridden")
+               else f"passed: {sc.get('why')}")
+    return (f'<div style="font-size:11.5px;color:#555;margin-top:4px"><b>Compound check.</b> {e(sc.get("rule") or "")} '
+            f'This compound {e(verdict)}.</div>')
 
 
 def answer_html(state, entry):

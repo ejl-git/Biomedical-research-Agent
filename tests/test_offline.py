@@ -48,6 +48,34 @@ PAPERS = [
 ]
 
 
+# Made-up registry entries, one per kind of case the scope guard must handle
+STRUCTURES = {DRUG.lower(): ("Testamide", "C10H9NO2", "AAAAAAAAAAAAAA-UHFFFAOYSA-N"),
+              "testarin": ("Testarin", "C21H20O6", "BBBBBBBBBBBBBB-UHFFFAOYSA-N")}
+SUBSTANCES_ONLY = {"testaroot"}                       # an extract: substance records, no defined compound
+CHEMBL_ONLY = {"testabody": {"pref_name": "TESTABODY", "molecule_chembl_id": "CHEMBL9", "molecule_type": "Antibody",
+                             "structure_type": "SEQ", "molecule_synonyms": [{"molecule_synonym": "Testabody", "syn_type": "INN"}]},
+               "testablend": {"pref_name": "TESTABLEND", "molecule_chembl_id": "CHEMBL8", "molecule_type": "Unknown",
+                              "structure_type": "NONE", "molecule_synonyms": [{"molecule_synonym": "Testablend", "syn_type": "OTHER"}]}}
+UNREACHABLE = {"testaflaky"}
+
+
+def fake_lookup_json(url, params=None, timeout=15, tries=2):
+    import urllib.parse as up
+    m = re.search(r"/(compound|substance)/name/([^/]+)/", url)
+    if not m:
+        data = fake_get_json(url, params, timeout, tries)
+        return ("ok", data) if data is not None else ("no", None)
+    name = up.unquote(m.group(2)).lower()
+    if name in UNREACHABLE:
+        return "failed", None
+    if m.group(1) == "compound" and name in STRUCTURES:
+        t, f, k = STRUCTURES[name]
+        return "ok", {"PropertyTable": {"Properties": [{"CID": 4242, "Title": t, "MolecularFormula": f, "InChIKey": k}]}}
+    if m.group(1) == "substance" and (name in SUBSTANCES_ONLY or name in STRUCTURES):
+        return "ok", {"InformationList": {"Information": [{"SID": [101, 102, 103]}]}}
+    return "no", None
+
+
 def fake_get_json(url, params=None, timeout=15, tries=2):
     q = (params or {}).get("query", "")
     if "pubchem" in url:
@@ -58,6 +86,11 @@ def fake_get_json(url, params=None, timeout=15, tries=2):
                 "TESTAMID", "Pilot 12;", "4METHYL2HTESTAMIDE2ONE", "4-Methyl-2H-testamid-2-one", "4METHYL2HTESTAMID2ONE",
                 "2H-Testamid-2-one, 4-methyl-", "Testamide, Gallofix"]}]}}
     if "chembl" in url:
+        want = str((params or {}).get("q", "")).lower()
+        if want in UNREACHABLE:
+            return None
+        if want in CHEMBL_ONLY:
+            return {"molecules": [CHEMBL_ONLY[want]]}
         if DRUG.lower() not in str(params).lower():
             return {"molecules": []}
         return {"molecules": [{"pref_name": "TESTAMIDE", "molecule_chembl_id": "CHEMBL0", "max_phase": 4,
@@ -95,6 +128,7 @@ def fake_get_json(url, params=None, timeout=15, tries=2):
 
 
 net.get_json = fake_get_json
+net.lookup_json = fake_lookup_json
 net.get = lambda *a, **k: None                                  # no full texts or PDFs offline
 
 
@@ -105,8 +139,8 @@ class FakeLLM:
 
     def json(self, prompt, label="", agent="", max_seconds=0):
         self.calls.append({"label": label, "agent": agent, "model": "fake-model", "ok": True})
-        if label == "scope: compound":
-            return {"drug_ok": "fries" not in prompt.lower(), "kind": "food", "why": "test"}
+        if label == "scope: constituents":
+            return {"constituents": ["Testarin", "Testarol"]}
         if label == "scope: questions":
             qs = re.findall(r"- (q\d+): (.*)", prompt)
             return {k: {"on_topic": "racing" not in t.lower(), "why": "test", "search_terms": ["adverse", "dose"],
@@ -246,8 +280,37 @@ def test_languages_and_eras():
 
 def test_scope():
     llm = FakeLLM()
-    assert EA.check_compound(llm, DRUG, True, None)["refusal"] is None and not llm.calls      # registry: no model call
-    assert EA.check_compound(llm, "french fries", False, {})["refusal"]
+    from evidence_agent.sources import pubchem_structure, chembl_match
+    check = lambda name: EA.check_compound(llm, name, pubchem_structure(name), chembl_match(name))
+    sc = check(DRUG)                                  # a defined compound in PubChem: passes, no model call
+    assert sc["drug_ok"] is True and sc["refusal"] is None and "CID 4242" in sc["why"] and not llm.calls
+    assert sc["rule"] == EA.COMPOUND_RULE and "Defined substances only" in sc["rule"]
+    sc = check("french fries")                        # in neither database: refused, told to check the spelling
+    assert sc["drug_ok"] is False and sc["reason"] == "not found" and "spelling" in sc["refusal"]
+
+
+def test_defined_substance_rule():
+    """Every kind of case, with mocked PubChem and ChEMBL answers. No allow or deny lists, no model 'is it a drug'."""
+    from evidence_agent.sources import pubchem_structure, chembl_match
+    llm = FakeLLM()
+    check = lambda name: EA.check_compound(llm, name, pubchem_structure(name), chembl_match(name))
+    bio = check("Testabody")                          # a biologic: not in PubChem as a compound, ChEMBL antibody
+    assert bio["drug_ok"] is True and "antibody" in bio["why"] and not llm.calls
+    ext = check("Testaroot")                          # an extract: PubChem substance records only
+    assert ext["drug_ok"] is False and ext["reason"] == "mixture" and "substance record" in ext["why"]
+    assert ext["suggestions"] == ["Testarin", "Testarol"] and "Testarin" in ext["refusal"]   # model only words it
+    assert [c["label"] for c in llm.calls] == ["scope: constituents"]
+    con = check("Testarin")                           # its defined constituent passes
+    assert con["drug_ok"] is True and con["refusal"] is None
+    mix = check("Testablend")                         # ChEMBL lists it, but with no defined molecule type
+    assert mix["drug_ok"] is False and mix["reason"] == "mixture" and "not as a defined molecule" in mix["why"]
+    gone = check("Zzqxamide")                         # in neither database
+    assert gone["drug_ok"] is False and gone["reason"] == "not found"
+    down = check("Testaflaky")                        # the databases didn't answer: not refused as 'not a drug'
+    assert down["drug_ok"] is None and down["reason"] == "unreachable" and "Try again" in down["refusal"]
+    assert EA.check_compound(None, "Testaroot", pubchem_structure("Testaroot"), {})["refusal"]   # works with no model
+    import inspect                                    # the old model "is it a drug?" pass route is gone
+    assert "scope: compound" not in inspect.getsource(EA.check_compound)
     qs = EA.check_questions(llm, DRUG, [DRUG], ["What adverse events were reported?", "Who won the racing championship?"])
     assert qs[0]["on_topic"] and not qs[1]["on_topic"]
 

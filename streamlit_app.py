@@ -144,12 +144,14 @@ def step_refused():
     scope = ss["scope"]
     hero("Evidence Agent", "This service reviews the evidence on drugs and compounds.", [f"Mode: {MODE_NAME}"])
     step_bar(1)
-    st.error(f"**Out of scope.** {scope['refusal']}\n\nThis service only reviews the published evidence on drugs and "
-             "pharmaceutical compounds.")
+    st.error(f"**Out of scope.** {scope['refusal']}\n\nThis service only reviews the published evidence on single, "
+             "defined drugs and compounds.")
+    if scope.get("rule"):
+        st.caption("Rule applied: " + scope["rule"])
     c1, c2 = st.columns(2)
     if c1.button("Try another name", type="primary", width="stretch"):
         reset("compound", "found", "scope"); st.rerun()
-    if c2.button("Override: I'm sure this is a drug or compound", width="stretch"):
+    if c2.button("Override: search it anyway", width="stretch"):
         scope["overridden"] = datetime.datetime.now().isoformat(timespec="seconds")
         st.rerun()
     st.caption("An override is saved with the run, so the report shows that a person let it through.")
@@ -180,6 +182,11 @@ def step_names():
     hero(f"Evidence Agent: {ss['compound']}", "Choose the names to search with.", [f"Mode: {MODE_NAME}"])
     step_bar(2)
     st.success(f"**{ss['compound']}**: {ss['scope']['why']}." + (" (Scope guard overridden.)" if ss["scope"].get("overridden") else ""))
+    if ss["scope"].get("resolved_to"):
+        st.warning(f"The registries matched this name to **{ss['scope']['resolved_to']}**. Check that this is the compound "
+                   "you meant before choosing names.")
+    if ss["scope"].get("rule"):
+        st.caption("Rule applied: " + ss["scope"]["rule"])
     if "name_rows" not in ss:
         with st.spinner(f"Planner: sorting {len(found['names'])} registry names (one model request)…"):
             ss["name_rows"] = [dict(n) for n in ss["planner"].names()]
@@ -368,7 +375,10 @@ def step_run_setup():
     hero(f"Evidence Agent: {ss['compound']}", "Ready to run the agents.",
          [f"Mode: {MODE_NAME}", f"{len(ss['names'])} names", f"{len(ss['languages'])} languages", f"{len(ss['questions'])} questions"])
     step_bar(5)
-    st.markdown("**Names:** " + ", ".join(ss["names"]) + "  \n**Languages:** " +
+    st.markdown(f"**Compound check:** {_h.escape(ss['scope'].get('why') or '')}" +
+                (" *(refused, overridden by you)*" if ss["scope"].get("overridden") else "") +
+                f"  \n<small>Rule applied: {_h.escape(ss['scope'].get('rule') or '')}</small>  \n" +
+                "**Names:** " + ", ".join(ss["names"]) + "  \n**Languages:** " +
                 ", ".join(EA.lang_name(c) for c in ss["languages"]) + "  \n**Questions:**\n" +
                 "\n".join(f"- {q['text']}" + (" *(scope guard overridden)*" if q.get("override") else "") +
                           f"  \n  <small>Scope: {_h.escape(EA.scope_text(q))}</small>" for q in ss["questions"]), unsafe_allow_html=True)
